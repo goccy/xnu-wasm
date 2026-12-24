@@ -24,7 +24,8 @@ runs:
         name=LLVM-$VERSION-Linux-X64
         curl -fsSL -o llvm.tar.zst "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/$name.tar.zst"
         echo "$SHA256  llvm.tar.zst" | sha256sum -c
-        tar --zstd -xf llvm.tar.zst --wildcards \
+        # The archive is made with a window larger than zstd takes unasked.
+        tar -I 'zstd --long=31' -xf llvm.tar.zst --wildcards \
           "$name/bin/clang*" "$name/bin/*lld*" "$name/bin/wasm-ld" "$name/bin/llvm-*" "$name/lib/clang/*"
         rm llvm.tar.zst
         echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
