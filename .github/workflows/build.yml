@@ -1,8 +1,8 @@
 name: build
 
-# Builds the kernel from source, boots it, translates it into Go and links a
-# program against the translation. It uploads nothing: THIRD-PARTY.md says
-# what a built kernel holds.
+# Builds the kernel from source, boots it, puts a release together, translates
+# the kernel into Go and links a program against the translation. It uploads
+# nothing: release.yml publishes the kernel of a tag.
 
 on:
   pull_request:
@@ -58,6 +58,9 @@ jobs:
 
       - name: Boot the kernel up to its first program
         run: make smoke
+
+      - name: Put a release together
+        run: make release
 
       - name: Translate the kernel into Go
         run: make bundle && cat build/xnuwasm2go/kernel.sha256

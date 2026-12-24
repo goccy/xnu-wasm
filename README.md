@@ -29,14 +29,16 @@ It imports a processor from its host, the module `guest_cpu`:
 ## Building
 
 Needed are git, Go, Python 3, Node 24, make, bison, flex, a C compiler, LLVM
-23 (clang, lld and the binary utilities; `LLVM` names their directory), Zig
+23.1.5 (clang, lld and the binary utilities; `LLVM` names their directory), Zig
 0.16.0 and Binaryen 133's `wasm-opt`. `.github/actions/toolchain` installs
-them on Ubuntu 24.04.
+them on Ubuntu 24.04. With these versions of LLVM and Binaryen the kernel is
+the same, byte for byte, wherever it is built.
 
 ```sh
 make kernel      # fetch and patch the sources, and build the kernel
 make initrd      # build the root file system: shells and BusyBox
 make smoke       # boot them in Node, up to the first program
+make release     # put the kernel together with its licenses and notices
 make bundle      # translate the kernel into the Go module build/xnuwasm2go
 make link-check  # link a program against the module for every target
 ```
@@ -44,7 +46,14 @@ make link-check  # link a program against the module for every target
 `make bundle` takes about 20 minutes and 12 GB of memory. Everything is
 written to `build/`, and nothing in the Makefile deletes a directory: after a
 change of the patches or of the pinned commit, remove `build/_xnu-unkernel`
-yourself, and `build/xnuwasm2go` before translating again.
+yourself, and `build/release` or `build/xnuwasm2go` before making them again.
+
+## Releases
+
+A tag `v*` has CI build the kernel and publish it as `xnu-wasm.tar.gz`, with
+its licenses, the notices of all it was compiled from, and where its source
+code is. The root file system, which holds GPL programs, and the translation
+into Go are not published.
 
 ## License
 
@@ -53,6 +62,6 @@ patch is under the license of what it changes: APSL-2.0 in `patches/xnu` and
 `patches/libpthread`, MPL-2.0 in `patches/corecrypto`.
 `corecrypto/ccdrbg_nisthmac.c` is PureDarwin's, MPL-2.0 or BSD-2-Clause.
 
-What the build makes is not covered by that, and this repository does not
-distribute it. [THIRD-PARTY.md](THIRD-PARTY.md) lists what it is made of; read
-the terms of those parts before you distribute a kernel you built.
+What the build makes is not covered by that. [THIRD-PARTY.md](THIRD-PARTY.md)
+lists what it is made of; read the terms of those parts before you distribute
+what you built.

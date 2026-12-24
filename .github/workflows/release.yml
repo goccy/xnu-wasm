@@ -1,0 +1,40 @@
+name: release
+
+# Builds the kernel of a tag from source, boots it, and publishes it with the
+# licenses and notices of what it is made of. The root file system and the
+# translation into Go are not published.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/toolchain
+
+      - name: Build the kernel
+        run: make kernel
+
+      - name: Build the root file system, to boot the kernel with
+        run: make initrd
+
+      - name: Boot the kernel up to its first program
+        run: make smoke
+
+      - name: Put the release together
+        run: make release
+
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" build/release/xnu-wasm.tar.gz --verify-tag --title "$TAG" --notes-file release/README.md

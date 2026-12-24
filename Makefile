@@ -33,6 +33,7 @@ SOURCE  := $(BUILD)/_xnu-unkernel
 KERNEL  := $(SOURCE)/build/kernel/xnu.wasm
 INITRD  := $(SOURCE)/build/rootfs.cpio
 BUNDLE  := $(BUILD)/xnuwasm2go
+RELEASE := $(BUILD)/release
 
 # The checkouts patches/ changes, as DIRECTORY-OF-PATCHES:CHECKOUT.
 PATCHED := corecrypto:corecrypto xnu:xnu-src libpthread:tools/libpthread
@@ -41,7 +42,7 @@ PATCHES := $(sort $(wildcard patches/*/*.patch)) scripts/prepare-xnu.sh $(sort $
 
 LINK_TARGETS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: all source mig kernel initrd smoke bundle link-check
+.PHONY: all source mig kernel initrd smoke release bundle link-check
 
 all: kernel initrd
 	$(MAKE) bundle
@@ -99,9 +100,13 @@ mig: source
 ## programs run on. LLVM names the directory of clang and wasm-ld; wasm-opt
 ## is taken from PATH. CCC_OVERRIDE_OPTIONS adds an option to each run of
 ## clang: the names of source files in the kernel's messages leave out the
-## directory of the checkout, so that the kernel does not depend on it.
+## directory of the checkout, so that the kernel does not depend on it. -MD
+## has clang write what each object was compiled from, for scripts/notices.py.
+## The section source is the notice the Apple Public Source License (2.3) wants
+## in the executable itself.
 kernel: mig
-	cd $(SOURCE) && KWEMU= CCC_OVERRIDE_OPTIONS='# +-ffile-prefix-map=$(abspath $(SOURCE))/=' python3 scripts/kbuild.py
+	cd $(SOURCE) && KWEMU= CCC_OVERRIDE_OPTIONS='# +-ffile-prefix-map=$(abspath $(SOURCE))/= +-MD' python3 scripts/kbuild.py
+	$(if $(LLVM),$(LLVM)/)llvm-objcopy --add-section=source=release/SOURCE $(KERNEL)
 
 ## initrd: build the root file system. zig is taken from PATH.
 initrd: source
@@ -111,6 +116,16 @@ initrd: source
 ## first program.
 smoke:
 	python3 scripts/smoke.py $(SOURCE)
+
+## release: put the kernel together with the licenses and notices of what it
+## is made of, as $(RELEASE)/xnu-wasm.tar.gz. $(RELEASE) must not exist yet.
+release:
+	mkdir $(RELEASE) $(RELEASE)/xnu-wasm
+	python3 scripts/notices.py $(SOURCE) > $(RELEASE)/xnu-wasm/NOTICES
+	cp $(KERNEL) release/README.md release/SOURCE module/APPLE_LICENSE THIRD-PARTY.md $(RELEASE)/xnu-wasm/
+	cp $(SOURCE)/xnu-src/osfmk/corecrypto/LICENSE $(RELEASE)/xnu-wasm/MPL_LICENSE
+	tar -czf $(RELEASE)/xnu-wasm.tar.gz -C $(RELEASE) xnu-wasm
+	shasum -a 256 $(KERNEL) $(RELEASE)/xnu-wasm.tar.gz
 
 ## bundle: translate the kernel made by make kernel into $(BUNDLE), a Go
 ## module: the translation, the root file system made by make initrd, the

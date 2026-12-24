@@ -1,0 +1,7 @@
+This is Apple's XNU kernel, changed and built for WebAssembly by
+https://github.com/goccy/xnu-wasm. Source Code of the Covered Code is
+available under the terms of the Apple Public Source License 2.0, and the
+source code of the corecrypto it is linked with under the terms of the
+Mozilla Public License 2.0, there: the Makefile of the release's tag, or of the
+commit the kernel was built from, fetches all the sources at pinned commits,
+changes them, and builds this kernel (make kernel).
