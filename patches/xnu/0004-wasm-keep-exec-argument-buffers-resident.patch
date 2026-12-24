@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:42:11 +0900
+Subject: [PATCH] wasm: keep exec argument buffers resident
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/kern/kern_exec.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..bd38430 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8244,10 +8244,20 @@ execargs_lock_sleep(void)
+ static kern_return_t
+ execargs_purgeable_allocate(char **execarg_address)
+ {
++#if defined(__wasm__)
++	/*
++	 * Kernel accesses do not go through page tables, so they cannot fault
++	 * a page in: the buffer has to stay resident.
++	 */
++	vm_offset_t addr = 0;
++	kern_return_t kr = kmem_alloc(bsd_pageable_map, &addr,
++	    BSD_PAGEABLE_SIZE_PER_EXEC, KMA_DATA, VM_KERN_MEMORY_BSD);
++#else
+ 	mach_vm_offset_t addr = 0;
+ 	kern_return_t kr = mach_vm_allocate_kernel(bsd_pageable_map, &addr,
+ 	    BSD_PAGEABLE_SIZE_PER_EXEC,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vmf_purgeable = true));
++#endif /* defined(__wasm__) */
+ 	*execarg_address = (char *)addr;
+ 	assert(kr == KERN_SUCCESS);
+ 	return kr;
+@@ -8256,17 +8266,26 @@ execargs_purgeable_allocate(char **execarg_address)
+ static kern_return_t
+ execargs_purgeable_reference(void *execarg_address)
+ {
++#if defined(__wasm__)
++	(void)execarg_address;
++	return KERN_SUCCESS;
++#else
+ 	int state = VM_PURGABLE_NONVOLATILE;
+ 	kern_return_t kr = vm_map_purgable_control(bsd_pageable_map,
+ 	    (vm_offset_t) execarg_address, VM_PURGABLE_SET_STATE, &state);
+ 
+ 	assert(kr == KERN_SUCCESS);
+ 	return kr;
++#endif /* defined(__wasm__) */
+ }
+ 
+ static kern_return_t
+ execargs_purgeable_volatilize(void *execarg_address)
+ {
++#if defined(__wasm__)
++	(void)execarg_address;
++	return KERN_SUCCESS;
++#else
+ 	int state = VM_PURGABLE_VOLATILE | VM_PURGABLE_ORDERING_OBSOLETE;
+ 	kern_return_t kr;
+ 	kr = vm_map_purgable_control(bsd_pageable_map,
+@@ -8275,6 +8294,7 @@ execargs_purgeable_volatilize(void *execarg_address)
+ 	assert(kr == KERN_SUCCESS);
+ 
+ 	return kr;
++#endif /* defined(__wasm__) */
+ }
+ 
+ static void
+-- 
+2.53.0
+

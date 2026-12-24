@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:52:32 +0900
+Subject: [PATCH] kwemu: add LDAPR, LDAPUR and STLUR (FEAT_LRCPC, FEAT_LRCPC2)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/a64/ldst.zig      | 28 ++++++++++++++++++++++++-
+ src/a64/ops.zig       |  2 ++
+ src/a64/tests_lse.zig | 49 ++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/src/a64/ldst.zig b/src/a64/ldst.zig
+index e0b7f4f..235a2eb 100644
+--- a/src/a64/ldst.zig
++++ b/src/a64/ldst.zig
+@@ -13,7 +13,9 @@
+ //! Load/store exclusive and ordered (LDXR, STXR, LDAXR, STLXR, LDXP, STXP,
+ //! LDAXP, STLXP, LDAR, STLR and the B/H forms) are excl.zig; the LSE
+ //! atomics (LDADD and the other atomic memory operations, SWP; CAS and
+-//! CASP through excl.zig) are lse.zig. ILLEGAL: LDAPR/RCpc, MTE tag
++//! CASP through excl.zig) are lse.zig. LDAPR, LDAPUR and STLUR
++//! (FEAT_LRCPC, LRCPC2) are their unordered forms and a barrier; they do not
++//! fault on unaligned addresses (FEAT_LSE2). ILLEGAL: MTE tag
+ //! loads/stores, LDRAA/LDRAB, LDLAR/STLLR.
+ 
+ const std = @import("std");
+@@ -21,7 +23,31 @@ const c = @import("common.zig");
+ const excl = @import("excl.zig");
+ const lse = @import("lse.zig");
+ 
++/// The LDUR/STUR form of a FEAT_LRCPC/LRCPC2 access (LDAPR, LDAPUR, LDAPURS*,
++/// STLUR), which differs only in its ordering. Null for every other word.
++pub fn unorderedForm(inst: u32) ?u32 {
++    // LDAPR: size 111000 101 11111 110000 Rn Rt
++    if (inst & 0x3fff_fc00 == 0x38bf_c000) return inst & 0xc000_03ff | 0x3840_0000;
++    // LDAPUR, STLUR: size 011001 opc 0 imm9 00 Rn Rt; opc as in LDUR
++    if (inst & 0x3f20_0c00 == 0x1900_0000) {
++        if (c.bits(inst, 31, 30) + c.bits(inst, 23, 22) >= 5) return null; // unallocated
++        return inst & 0xc0ff_ffff | 0x3800_0000;
++    }
++    return null;
++}
++
++/// One CPU needs no ordering; with several, a load is followed and a store
++/// preceded by a full fence.
++fn ordered(s: c.St, plain: u32) c.Error!c.Exit {
++    const load = c.bits(plain, 23, 22) != 0;
++    if (!load) c.barrier(s);
++    const r = try single(s, plain);
++    if (load) c.barrier(s);
++    return r;
++}
++
+ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
++    if (unorderedForm(inst)) |plain| return ordered(s, plain);
+     if (inst & 0x3f00_0000 == 0x0800_0000) return exclusive(s, inst);
+     if (inst & 0x3b00_0000 == 0x1800_0000) return literal(s, inst);
+     if (inst & 0x3800_0000 == 0x2800_0000) return pair(s, inst);
+diff --git a/src/a64/ops.zig b/src/a64/ops.zig
+index a658a7f..62e4ac7 100644
+--- a/src/a64/ops.zig
++++ b/src/a64/ops.zig
+@@ -614,6 +614,8 @@ fn branch(inst: u32, pc: u64) Decoded {
+ fn ldst(inst: u32, pc: u64) Decoded {
+     if (inst & 0xbe00_0000 == 0x0c00_0000) return generic(inst, pc, false); // AdvSIMD structures
+     if (inst & 0x3f00_0000 == 0x0800_0000) return generic(inst, pc, false); // exclusive, ordered
++    if (@import("ldst.zig").unorderedForm(inst)) |plain|
++        return if (c.smp) generic(inst, pc, false) else single(plain, pc);
+     if (inst & 0x3b00_0000 == 0x1800_0000) return literal(inst, pc);
+     if (inst & 0x3800_0000 == 0x2800_0000) return pair(inst, pc);
+     if (inst & 0x3800_0000 == 0x3800_0000) return single(inst, pc);
+diff --git a/src/a64/tests_lse.zig b/src/a64/tests_lse.zig
+index a414c89..5679664 100644
+--- a/src/a64/tests_lse.zig
++++ b/src/a64/tests_lse.zig
+@@ -332,7 +332,7 @@ test "a64 lse: ILLEGAL while disabled, reserved neighbours ILLEGAL, ID_AA64ISAR0
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (1 << 12), // o3 = 1, opc = 001 (ST64BV0, RCWCLR)
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (2 << 12),
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (3 << 12), // ST64B, LD64B
+-        ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), // LDAPR (FEAT_LRCPC)
++        ldop(3, 1, 0, .add, 1, 3, 2) | (1 << 15) | (4 << 12), // LDAPR with Rs != 11111
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (5 << 12),
+         ldop(3, 0, 0, .add, 1, 3, 2) | (1 << 15) | (7 << 12),
+         casw(3, 0, 0, 1, 3, 2) & ~@as(u32, 1 << 10), // CAS with Rt2 != 11111
+@@ -504,3 +504,50 @@ test "a64 lse: shared-memory atomics on host threads: counters, a CAS lock, 128-
+     try t.expectEqual(@as(u64, per * nthreads / 2 - 1), sh.pair[0]);
+     try t.expectEqual(@as(u64, 8), sh.pair[1]);
+ }
++
++test "a64 rcpc: LDAPR, LDAPUR, LDAPURS, STLUR" {
++    var m = try mach.Machine.init(t.allocator);
++    defer m.deinit();
++    m.mapData(0x40000, 1);
++    std.mem.writeInt(u64, m.at(0x40100)[0..8], 0x8182_8384_f5f6_f7f8, .little);
++    m.regs = .{};
++    m.regs.x[1] = 0x40100;
++    m.regs.x[2] = 0x40104;
++    m.regs.x[9] = 0x1122_3344_5566_7788;
++    m.code(0x10000, &.{
++        0xf8bf_c023, // ldapr x3, [x1]
++        0xb8bf_c024, // ldapr w4, [x1]
++        0x38bf_c025, // ldaprb w5, [x1]
++        0xd95f_c046, // ldapur x6, [x2, #-4]
++        0x5940_4027, // ldapurh w7, [x1, #4]
++        0x9980_0028, // ldapursw x8, [x1]
++        0xd900_8029, // stlur x9, [x1, #8]
++        0x1901_0029, // stlurb w9, [x1, #16]
++        0xf8bf_c03f, // ldapr xzr, [x1]
++        svc0,
++    });
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
++    try t.expectEqual(@as(u64, 0x8182_8384_f5f6_f7f8), m.regs.x[3]);
++    try t.expectEqual(@as(u64, 0xf5f6_f7f8), m.regs.x[4]);
++    try t.expectEqual(@as(u64, 0xf8), m.regs.x[5]);
++    try t.expectEqual(@as(u64, 0x8182_8384_f5f6_f7f8), m.regs.x[6]);
++    try t.expectEqual(@as(u64, 0x8384), m.regs.x[7]);
++    try t.expectEqual(@as(u64, 0xffff_ffff_f5f6_f7f8), m.regs.x[8]);
++    try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, m.at(0x40108)[0..8], .little));
++    try t.expectEqual(@as(u8, 0x88), m.at(0x40110)[0]);
++    // unallocated: size 11 with opc 1x, size 10 with opc 11
++    for ([_]u32{ 0xd980_0028, 0xd9c0_0028, 0x99c0_0028 }) |w| {
++        m.code(0x11000, &.{w});
++        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
++    }
++}
++
++test "a64: TPIDRRO_EL0 reads what the kernel set" {
++    var m = try mach.Machine.init(t.allocator);
++    defer m.deinit();
++    m.regs = .{};
++    m.regs.tpidrro_el0 = 0x1234_5678_9abc_def0;
++    m.code(0x10000, &.{ 0xd53b_d060, svc0 }); // mrs x0, tpidrro_el0
++    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
++    try t.expectEqual(@as(u64, 0x1234_5678_9abc_def0), m.regs.x[0]);
++}
+-- 
+2.53.0
+
