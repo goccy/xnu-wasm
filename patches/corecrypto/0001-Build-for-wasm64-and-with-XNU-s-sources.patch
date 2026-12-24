@@ -1,0 +1,140 @@
+From f970afd7729752212cb420769a509bdb39736e87 Mon Sep 17 00:00:00 2001
+From: goccy <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:20:45 +0900
+Subject: [PATCH] Build for wasm64 and with XNU's sources
+
+wasm64 has 8-byte units and no assembly. XNU's sources name the contexts
+and the DER blobs by struct tag or typedef, expect the HMAC_DRBG, the
+digests' OIDs under a second name and two sizes of GCM, and take the lock
+types from cckprng.h.
+---
+ cc/include/corecrypto/cc_config.h      | 7 ++++++-
+ ccder/include/ccder_blob.h             | 4 ++++
+ ccdigest/include/corecrypto/ccdigest.h | 5 ++++-
+ ccdrbg/include/corecrypto/ccdrbg.h     | 3 +++
+ cchmac/include/corecrypto/cchmac.h     | 5 ++++-
+ cckprng/include/corecrypto/cckprng.h   | 1 +
+ ccmode/include/corecrypto/ccmode.h     | 4 ++++
+ ccsha2/include/corecrypto/ccsha2.h     | 6 ++++++
+ 8 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/cc/include/corecrypto/cc_config.h b/cc/include/corecrypto/cc_config.h
+index bd91004..9cc11af 100644
+--- a/cc/include/corecrypto/cc_config.h
++++ b/cc/include/corecrypto/cc_config.h
+@@ -92,10 +92,15 @@
+     #if !defined(CC_ENABLE_ASM)
+         #define CC_ENABLE_ASM   0
+     #endif
++#elif defined (__wasm64__) && __wasm64__
++    #define CC_ARCH_WASM64   1
++    #if !defined(CC_ENABLE_ASM)
++        #define CC_ENABLE_ASM   0
++    #endif
+ #endif
+ 
+ /* Configure the size of cc units, which is usually the register size. */
+-#if CC_ARCH_X86_64 || CC_ARCH_ARM64 || CC_ARCH_RISCV64
++#if CC_ARCH_X86_64 || CC_ARCH_ARM64 || CC_ARCH_RISCV64 || CC_ARCH_WASM64
+     #define CC_UNIT_SIZE    8
+ #elif CC_ARCH_I386 || CC_ARCH_ARM
+     #define CC_UNIT_SIZE    4
+diff --git a/ccder/include/ccder_blob.h b/ccder/include/ccder_blob.h
+index 1ac9d4f..071b295 100644
+--- a/ccder/include/ccder_blob.h
++++ b/ccder/include/ccder_blob.h
+@@ -58,4 +58,8 @@ struct ccder_read_blob {
+ #define CCDER_HIGH_TAG_NUMBER   CCASN1_HIGH_TAG_NUMBER
+ #define CCDER_TELETEX_STRING    CCDER_T61_STRING
+ 
++/* XNU's CoreEntitlements headers name the blobs without the tag. */
++typedef struct ccder_blob ccder_blob;
++typedef struct ccder_read_blob ccder_read_blob;
++
+ #endif /* __CORECRYPTO_CCDER_BLOB_H__ */
+diff --git a/ccdigest/include/corecrypto/ccdigest.h b/ccdigest/include/corecrypto/ccdigest.h
+index 3c77856..42b1738 100644
+--- a/ccdigest/include/corecrypto/ccdigest.h
++++ b/ccdigest/include/corecrypto/ccdigest.h
+@@ -36,7 +36,10 @@ typedef ccdigest_state *ccdigest_state_t;
+  * block (block_size)
+  * num   (uint32_t)
+  */
+-cc_aligned_struct(8) ccdigest_ctx;
++/* XNU's sources name the struct by its tag. */
++typedef struct ccdigest_ctx {
++    uint8_t byte[8];
++} cc_aligned(8) ccdigest_ctx;
+ 
+ typedef ccdigest_ctx *ccdigest_ctx_t;
+ 
+diff --git a/ccdrbg/include/corecrypto/ccdrbg.h b/ccdrbg/include/corecrypto/ccdrbg.h
+index 486593c..f6cca01 100644
+--- a/ccdrbg/include/corecrypto/ccdrbg.h
++++ b/ccdrbg/include/corecrypto/ccdrbg.h
+@@ -106,6 +106,9 @@ struct ccdrbg_nisthmac_custom {
+ // optionally add Hash_DRBG? i doubt many places would use it but it would be useful for someone surely.
+ //
+ 
++/* The HMAC_DRBG of NIST SP 800-90A, 10.1.2, which XNU's early_random() uses. */
++void ccdrbg_factory_nisthmac(struct ccdrbg_info *info, const struct ccdrbg_nisthmac_custom *custom);
++
+ CC_END_DECLS
+ 
+ #endif /* __CORECRYPTO_CCDRBG_H__  */
+diff --git a/cchmac/include/corecrypto/cchmac.h b/cchmac/include/corecrypto/cchmac.h
+index 4e5cb24..70cda81 100644
+--- a/cchmac/include/corecrypto/cchmac.h
++++ b/cchmac/include/corecrypto/cchmac.h
+@@ -19,7 +19,10 @@
+ 
+ CC_BEGIN_DECLS
+ 
+-cc_aligned_struct(8) cchmac_ctx;
++/* XNU's sources name the struct by its tag. */
++typedef struct cchmac_ctx {
++    uint8_t byte[8];
++} cc_aligned(8) cchmac_ctx;
+ 
+ typedef cchmac_ctx *cchmac_ctx_t;
+ 
+diff --git a/cckprng/include/corecrypto/cckprng.h b/cckprng/include/corecrypto/cckprng.h
+index ab86b8e..9137fe2 100644
+--- a/cckprng/include/corecrypto/cckprng.h
++++ b/cckprng/include/corecrypto/cckprng.h
+@@ -10,6 +10,7 @@
+ #define __CORECRYPTO_CCKPRNG_H__
+ 
+ #include <corecrypto/cc.h>
++#include <corecrypto/cc_lock.h>
+ #include <corecrypto/ccdrbg.h>
+ 
+ CC_BEGIN_DECLS
+diff --git a/ccmode/include/corecrypto/ccmode.h b/ccmode/include/corecrypto/ccmode.h
+index 839d57f..4fab252 100644
+--- a/ccmode/include/corecrypto/ccmode.h
++++ b/ccmode/include/corecrypto/ccmode.h
+@@ -471,4 +471,8 @@ CC_INLINE size_t ccofb_block_size(const struct ccmode_ofb *mode) { return mode->
+ 
+ CC_END_DECLS
+ 
++/* The sizes of NIST SP 800-38D XNU's hibernation header uses. */
++#define CCGCM_IV_NBYTES     12
++#define CCGCM_BLOCK_NBYTES  16
++
+ #endif /* __CORECRYPTO_CCMODE_H__ */
+diff --git a/ccsha2/include/corecrypto/ccsha2.h b/ccsha2/include/corecrypto/ccsha2.h
+index bd0c570..89a3d55 100644
+--- a/ccsha2/include/corecrypto/ccsha2.h
++++ b/ccsha2/include/corecrypto/ccsha2.h
+@@ -100,4 +100,10 @@ extern const struct ccdigest_info ccsha512_256_ltc_di;
+ 
+ CC_END_DECLS
+ 
++/* The digests' OIDs by the names XNU's callers of RSA use. */
++#define CC_DIGEST_OID_SHA224 ccoid_sha224
++#define CC_DIGEST_OID_SHA256 ccoid_sha256
++#define CC_DIGEST_OID_SHA384 ccoid_sha384
++#define CC_DIGEST_OID_SHA512 ccoid_sha512
++
+ #endif /* __CORECRYPTO_CCSHA2_H__ */

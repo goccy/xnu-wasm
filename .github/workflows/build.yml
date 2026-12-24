@@ -56,7 +56,7 @@ jobs:
       - name: Build the root file system
         run: make initrd
 
-      - name: Boot the kernel and run programs
+      - name: Boot the kernel up to its first program
         run: make smoke
 
       - name: Translate the kernel into Go

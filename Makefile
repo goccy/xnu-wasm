@@ -8,6 +8,11 @@
 XNU_UNKERNEL_REPO   := https://github.com/LakoMoor/xnu-unkernel.git
 XNU_UNKERNEL_COMMIT := 6b422a9973c7a2383d4d1c103158a92406d90b65
 
+# The implementation of corecrypto that takes the place of Apple's
+# (scripts/prepare-xnu.sh).
+CORECRYPTO_REPO   := https://github.com/Vali0004/corecrypto.git
+CORECRYPTO_COMMIT := 4188956490b8a85cf5163ffc22c0e58b12f519b5
+
 # The date the kernel states for its build: the pinned commit's, so that
 # the same sources give the same kernel.
 export SOURCE_DATE_EPOCH := 1796205126
@@ -29,10 +34,10 @@ KERNEL  := $(SOURCE)/build/kernel/xnu.wasm
 INITRD  := $(SOURCE)/build/rootfs.cpio
 BUNDLE  := $(BUILD)/xnuwasm2go
 
-# The checkouts scripts/fetch.sh makes that patches/ changes, as
-# DIRECTORY-OF-PATCHES:CHECKOUT.
-PATCHED := xnu:xnu-src libpthread:tools/libpthread kwemu:unkernel
-PATCHES := $(sort $(wildcard patches/*/*.patch))
+# The checkouts patches/ changes, as DIRECTORY-OF-PATCHES:CHECKOUT.
+PATCHED := corecrypto:corecrypto xnu:xnu-src libpthread:tools/libpthread
+# All that this repository changes in the sources.
+PATCHES := $(sort $(wildcard patches/*/*.patch)) scripts/prepare-xnu.sh $(sort $(wildcard corecrypto/*.c))
 
 LINK_TARGETS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
@@ -42,8 +47,9 @@ all: kernel initrd
 	$(MAKE) bundle
 
 ## source: check out xnu-unkernel at $(XNU_UNKERNEL_COMMIT) into $(SOURCE),
-## fetch the sources it pins and apply its patches (scripts/fetch.sh), then
-## those of patches/. The checkout is made in $(SOURCE).tmp and renamed
+## fetch the sources it pins and apply its patches (scripts/fetch.sh), take
+## out the parts of XNU this build replaces (scripts/prepare-xnu.sh), then
+## apply those of patches/. The checkout is made in $(SOURCE).tmp and renamed
 ## when it is complete. Nothing here deletes a directory: after a change of
 ## the commit or of patches/, or a checkout that failed, remove the
 ## directory yourself.
@@ -59,9 +65,17 @@ source:
 		git -C $(SOURCE).tmp fetch -q --depth 1 origin $(XNU_UNKERNEL_COMMIT); \
 		git -C $(SOURCE).tmp -c advice.detachedHead=false checkout -q --detach FETCH_HEAD; \
 		sh $(SOURCE).tmp/scripts/fetch.sh; \
+		git init -q $(SOURCE).tmp/corecrypto; \
+		git -C $(SOURCE).tmp/corecrypto remote add origin $(CORECRYPTO_REPO); \
+		git -C $(SOURCE).tmp/corecrypto fetch -q --depth 1 origin $(CORECRYPTO_COMMIT); \
+		git -C $(SOURCE).tmp/corecrypto -c advice.detachedHead=false checkout -q --detach FETCH_HEAD; \
+		as='-c user.name=xnu-wasm -c user.email=xnu-wasm@localhost -c commit.gpgsign=false'; \
 		for pair in $(PATCHED); do \
-			git -C $(SOURCE).tmp/$${pair#*:} -c user.name=xnu-wasm -c user.email=xnu-wasm@localhost \
-				-c commit.gpgsign=false am -q $(CURDIR)/patches/$${pair%%:*}/*.patch; \
+			if [ $$pair = xnu:xnu-src ]; then \
+				sh scripts/prepare-xnu.sh $(SOURCE).tmp/xnu-src $(SOURCE).tmp/corecrypto; \
+				git -C $(SOURCE).tmp/xnu-src $$as commit -q -m 'Take out corecrypto and the header of kwemu'; \
+			fi; \
+			git -C $(SOURCE).tmp/$${pair#*:} $$as am -q $(CURDIR)/patches/$${pair%%:*}/*.patch; \
 		done; \
 		cat $(PATCHES) > $(SOURCE).tmp/.applied-patches; \
 		mv $(SOURCE).tmp $(SOURCE); \
@@ -80,23 +94,23 @@ source:
 mig: source
 	cd $(SOURCE) && sh scripts/build-mig.sh
 
-## kernel: build the guest's processor (kwemu, with its JIT) and the kernel.
-## LLVM names the directory of clang and wasm-ld; zig and wasm-opt are
-## taken from PATH. CCC_OVERRIDE_OPTIONS adds an option to each run of
+## kernel: build the kernel. An empty KWEMU leaves out the emulator
+## xnu-unkernel links into it: the host gives the kernel the processor its
+## programs run on. LLVM names the directory of clang and wasm-ld; wasm-opt
+## is taken from PATH. CCC_OVERRIDE_OPTIONS adds an option to each run of
 ## clang: the names of source files in the kernel's messages leave out the
 ## directory of the checkout, so that the kernel does not depend on it.
 kernel: mig
-	cd $(SOURCE)/unkernel && zig build -Dkwemu-jit=true
-	cd $(SOURCE) && CCC_OVERRIDE_OPTIONS='# +-ffile-prefix-map=$(abspath $(SOURCE))/=' python3 scripts/kbuild.py
+	cd $(SOURCE) && KWEMU= CCC_OVERRIDE_OPTIONS='# +-ffile-prefix-map=$(abspath $(SOURCE))/=' python3 scripts/kbuild.py
 
-## initrd: build the root file system.
+## initrd: build the root file system. zig is taken from PATH.
 initrd: source
 	cd $(SOURCE) && python3 scripts/build-userland.py
 
-## smoke: boot the kernel in Node with the root file system and run some
-## programs (xnu-unkernel's own test).
+## smoke: boot the kernel in Node, with the root file system, up to its
+## first program.
 smoke:
-	cd $(SOURCE) && python3 scripts/smoke-node.py
+	python3 scripts/smoke.py $(SOURCE)
 
 ## bundle: translate the kernel made by make kernel into $(BUNDLE), a Go
 ## module: the translation, the root file system made by make initrd, the
@@ -114,6 +128,7 @@ bundle:
 	cp $(INITRD) $(BUNDLE)/initrd.cpio
 	shasum -a 256 $(KERNEL) | cut -d ' ' -f 1 | tr -d '\n' > $(BUNDLE)/kernel.sha256
 	cp module/go.mod module/bundle.go module/COPYING module/APPLE_LICENSE THIRD-PARTY.md $(BUNDLE)/
+	cp $(SOURCE)/xnu-src/osfmk/corecrypto/LICENSE $(BUNDLE)/MPL_LICENSE
 	go run ./cmd/modulesize -dir $(BUNDLE)
 
 ## link-check: link a program that uses the bundle for each of

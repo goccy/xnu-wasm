@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: goccy <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:21:06 +0900
+Subject: [PATCH] wasm: link the MPL-2.0 corecrypto
+
+Name its sources, and take MD5, SHA-1 and SHA-384 from it, which the
+provider had its own of.
+---
+ osfmk/conf/files                   |  49 +++++---
+ osfmk/corecrypto/ccwasm_provider.c | 184 +----------------------------
+ 2 files changed, 36 insertions(+), 197 deletions(-)
+
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 75bbfc1..f918d29 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -372,36 +372,49 @@ osfmk/kern/telemetry.c			optional config_telemetry
+ osfmk/kern/trap_telemetry.c		optional config_telemetry
+ osfmk/kern/bootprofile.c		optional config_telemetry
+ 
+-# Built-in corecrypto for early_random():
++# Built-in corecrypto, for early_random() and ccwasm_provider.c:
++osfmk/corecrypto/cc_abort.c	standard
+ osfmk/corecrypto/cc_clear.c	standard
+ osfmk/corecrypto/cc_cmp_safe.c	standard
+-osfmk/corecrypto/cc_abort.c	standard
++osfmk/corecrypto/cc_copy.c	standard
+ osfmk/corecrypto/cc_try_abort.c	standard
+-osfmk/corecrypto/cc_dit.c	standard
+-osfmk/corecrypto/cccbc.c	standard
+-osfmk/corecrypto/ccdrbg.c	standard
+-osfmk/corecrypto/ccdrbg_nisthmac.c	standard
++osfmk/corecrypto/cccbc_block_size.c	standard
++osfmk/corecrypto/cccbc_context_size.c	standard
++osfmk/corecrypto/cccbc_init.c	standard
++osfmk/corecrypto/cccbc_one_shot.c	standard
++osfmk/corecrypto/cccbc_set_iv.c	standard
++osfmk/corecrypto/cccbc_update.c	standard
++osfmk/corecrypto/ccdigest.c	standard
++osfmk/corecrypto/ccdigest_final.c	standard
++osfmk/corecrypto/ccdigest_final_64be.c	standard
++osfmk/corecrypto/ccdigest_final_64le.c	standard
+ osfmk/corecrypto/ccdigest_init.c	standard
+ osfmk/corecrypto/ccdigest_update.c	standard
+-osfmk/corecrypto/ccgcm.c	standard
+-osfmk/corecrypto/ccmode_gcm_gf_mult.c	standard
+-osfmk/corecrypto/ccmode_gcm_mult_h.c	standard
+-osfmk/corecrypto/cchkdf.c	standard
++osfmk/corecrypto/ccdrbg.c	standard
++osfmk/corecrypto/ccdrbg_nisthmac.c	standard
+ osfmk/corecrypto/cchmac.c	standard
++osfmk/corecrypto/cchmac_final.c	standard
+ osfmk/corecrypto/cchmac_init.c	standard
+ osfmk/corecrypto/cchmac_update.c	standard
+-osfmk/corecrypto/cchmac_final.c	standard
+-osfmk/corecrypto/ccdigest_final_64be.c	standard
+-
+-osfmk/corecrypto/ccsha256_di.c	standard
+-osfmk/corecrypto/ccsha256_initial_state.c	standard
++osfmk/corecrypto/ccmd5_ltc.c	standard
++osfmk/corecrypto/ccsha1_initial_state.c	standard
++osfmk/corecrypto/ccsha1_ltc.c	standard
++osfmk/corecrypto/ccsha224_initial_state.c	standard
++osfmk/corecrypto/ccsha224_ltc_di.c	standard
+ osfmk/corecrypto/ccsha256_K.c	standard
++osfmk/corecrypto/ccsha256_initial_state.c	standard
+ osfmk/corecrypto/ccsha256_ltc_compress.c	standard
+ osfmk/corecrypto/ccsha256_ltc_di.c	standard
+-
+-osfmk/corecrypto/ccsha512_di.c	standard
+-osfmk/corecrypto/ccsha512_initial_state.c	standard
++osfmk/corecrypto/ccsha2_selectors.c	standard
++osfmk/corecrypto/ccsha384_initial_state.c	standard
++osfmk/corecrypto/ccsha384_ltc_di.c	standard
++osfmk/corecrypto/ccsha512_224_initial_state.c	standard
++osfmk/corecrypto/ccsha512_224_ltc_di.c	standard
++osfmk/corecrypto/ccsha512_256_initial_state.c	standard
++osfmk/corecrypto/ccsha512_256_ltc_di.c	standard
+ osfmk/corecrypto/ccsha512_K.c	standard
++osfmk/corecrypto/ccsha512_final.c	standard
++osfmk/corecrypto/ccsha512_initial_state.c	standard
+ osfmk/corecrypto/ccsha512_ltc_compress.c	standard
+ osfmk/corecrypto/ccsha512_ltc_di.c	standard
+ 
+diff --git a/osfmk/corecrypto/ccwasm_provider.c b/osfmk/corecrypto/ccwasm_provider.c
+index c4743d4..d3d5301 100644
+--- a/osfmk/corecrypto/ccwasm_provider.c
++++ b/osfmk/corecrypto/ccwasm_provider.c
+@@ -6,7 +6,8 @@
+  * kernel PRNG (register_and_init_prng) and the libkern crypto function
+  * table (register_crypto_functions).  wasm has no kexts, so this built-in
+  * provider does both from the corecrypto pieces the kernel carries for
+- * early_random(): HMAC-SHA256 DRBG, SHA-2, HMAC, plus SHA-1, MD5, AES here.
++ * early_random() (HMAC-SHA256 DRBG, SHA-2, HMAC), its SHA-1 and MD5, and the
++ * AES here.
+  * Of the ciphers only AES-ECB/CBC is provided (no DES, XTS, GCM, ChaCha).
+  */
+ #include <stdbool.h>
+@@ -20,6 +21,7 @@
+ #include <corecrypto/ccdigest.h>
+ #include <corecrypto/ccdigest_priv.h>
+ #include <corecrypto/cchmac.h>
++#include <corecrypto/ccmd5.h>
+ #include <corecrypto/ccsha1.h>
+ #include <corecrypto/ccsha2.h>
+ #include <corecrypto/ccdrbg.h>
+@@ -29,186 +31,10 @@
+ #include <corecrypto/ccaes.h>
+ #include <libkern/crypto/register_crypto.h>
+ #include <libkern/crypto/rand.h>
+-#include "ccdigest_internal.h"
+-#include "ccsha2_internal.h"
+ 
+ extern void register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *funcs);
+ extern void read_random(void *buffer, u_int numbytes);
+ 
+-#pragma mark SHA-1
+-
+-#define ROL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+-
+-static const uint32_t ccsha1_initial_state[5] = {
+-	0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
+-};
+-
+-static void
+-ccsha1_wasm_compress(ccdigest_state_t state, size_t nblocks, const void *in)
+-{
+-	uint32_t *s = ccdigest_u32(state);
+-	const uint8_t *p = in;
+-
+-	while (nblocks--) {
+-		uint32_t w[80], a = s[0], b = s[1], c = s[2], d = s[3], e = s[4];
+-
+-		for (int i = 0; i < 16; i++) {
+-			w[i] = cc_load32_be(p + 4 * i);
+-		}
+-		for (int i = 16; i < 80; i++) {
+-			w[i] = ROL32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+-		}
+-		for (int i = 0; i < 80; i++) {
+-			uint32_t f, k;
+-			if (i < 20) {
+-				f = (b & c) | (~b & d); k = 0x5a827999;
+-			} else if (i < 40) {
+-				f = b ^ c ^ d; k = 0x6ed9eba1;
+-			} else if (i < 60) {
+-				f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc;
+-			} else {
+-				f = b ^ c ^ d; k = 0xca62c1d6;
+-			}
+-			uint32_t t = ROL32(a, 5) + f + e + k + w[i];
+-			e = d; d = c; c = ROL32(b, 30); b = a; a = t;
+-		}
+-		s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e;
+-		p += CCSHA1_BLOCK_SIZE;
+-	}
+-}
+-
+-const struct ccdigest_info ccsha1_ltc_di = {
+-	.output_size = CCSHA1_OUTPUT_SIZE,
+-	.state_size = CCSHA1_STATE_SIZE,
+-	.block_size = CCSHA1_BLOCK_SIZE,
+-	.oid_size = ccoid_sha1_len,
+-	.oid = ccoid_sha1,
+-	.initial_state = ccsha1_initial_state,
+-	.compress = ccsha1_wasm_compress,
+-	.final = ccdigest_final_64be,
+-};
+-
+-const struct ccdigest_info *
+-ccsha1_di(void)
+-{
+-	return &ccsha1_ltc_di;
+-}
+-
+-#pragma mark MD5
+-
+-static const uint32_t ccmd5_initial_state[4] = {
+-	0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476,
+-};
+-
+-static void
+-ccmd5_wasm_compress(ccdigest_state_t state, size_t nblocks, const void *in)
+-{
+-	static const uint32_t K[64] = {
+-		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+-		0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+-		0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+-		0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+-		0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+-		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+-		0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+-		0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+-	};
+-	static const uint8_t R[64] = {
+-		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+-		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+-		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+-		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+-	};
+-	uint32_t *s = ccdigest_u32(state);
+-	const uint8_t *p = in;
+-
+-	while (nblocks--) {
+-		uint32_t m[16], a = s[0], b = s[1], c = s[2], d = s[3];
+-
+-		for (int i = 0; i < 16; i++) {
+-			m[i] = cc_load32_le(p + 4 * i);
+-		}
+-		for (int i = 0; i < 64; i++) {
+-			uint32_t f;
+-			int g;
+-			if (i < 16) {
+-				f = (b & c) | (~b & d); g = i;
+-			} else if (i < 32) {
+-				f = (d & b) | (~d & c); g = (5 * i + 1) & 15;
+-			} else if (i < 48) {
+-				f = b ^ c ^ d; g = (3 * i + 5) & 15;
+-			} else {
+-				f = c ^ (b | ~d); g = (7 * i) & 15;
+-			}
+-			uint32_t t = d;
+-			d = c; c = b;
+-			b = b + ROL32(a + f + K[i] + m[g], R[i]);
+-			a = t;
+-		}
+-		s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+-		p += 64;
+-	}
+-}
+-
+-/* ccdigest_final_64be with a little-endian length and output (MD5) */
+-void
+-ccdigest_final_64le(const struct ccdigest_info *di, ccdigest_ctx_t ctx, unsigned char *digest)
+-{
+-	if (ccdigest_num(di, ctx) >= di->block_size) {
+-		ccdigest_num(di, ctx) = 0;
+-	}
+-	ccdigest_di_decl(di, tmp);
+-	cc_memcpy(tmp, ctx, ccdigest_di_size(di));
+-
+-	ccdigest_nbits(di, tmp) += ccdigest_num(di, tmp) * 8;
+-	ccdigest_data(di, tmp)[ccdigest_num(di, tmp)++] = 0x80;
+-	if (ccdigest_num(di, tmp) > 64 - 8) {
+-		while (ccdigest_num(di, tmp) < 64) {
+-			ccdigest_data(di, tmp)[ccdigest_num(di, tmp)++] = 0;
+-		}
+-		di->compress(ccdigest_state(di, tmp), 1, ccdigest_data(di, tmp));
+-		ccdigest_num(di, tmp) = 0;
+-	}
+-	while (ccdigest_num(di, tmp) < 64 - 8) {
+-		ccdigest_data(di, tmp)[ccdigest_num(di, tmp)++] = 0;
+-	}
+-	cc_store64_le(ccdigest_nbits(di, tmp), ccdigest_data(di, tmp) + 64 - 8);
+-	di->compress(ccdigest_state(di, tmp), 1, ccdigest_data(di, tmp));
+-	for (unsigned int i = 0; i < di->output_size / 4; i++) {
+-		cc_store32_le(ccdigest_state_u32(di, tmp)[i], digest + (4 * i));
+-	}
+-	ccdigest_di_clear(di, tmp);
+-}
+-
+-static const struct ccdigest_info ccmd5_wasm_di = {
+-	.output_size = 16,
+-	.state_size = 16,
+-	.block_size = 64,
+-	.oid_size = 10,
+-	.oid = CC_DIGEST_OID_MD5,
+-	.initial_state = ccmd5_initial_state,
+-	.compress = ccmd5_wasm_compress,
+-	.final = ccdigest_final_64le,
+-};
+-
+-#pragma mark SHA-384
+-
+-static const uint64_t ccsha384_wasm_initial_state[8] = {
+-	0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+-	0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
+-};
+-
+-const struct ccdigest_info ccsha384_ltc_di = {
+-	.output_size = CCSHA384_OUTPUT_SIZE,
+-	.state_size = CCSHA512_STATE_SIZE,
+-	.block_size = CCSHA512_BLOCK_SIZE,
+-	.oid_size = ccoid_sha384_len,
+-	.oid = CC_DIGEST_OID_SHA384,
+-	.initial_state = ccsha384_wasm_initial_state,
+-	.compress = ccsha512_ltc_compress,
+-	.final = ccsha512_final,
+-};
+-
+ #pragma mark digest and HMAC entry points
+ 
+ static void
+@@ -268,7 +94,7 @@ static const struct ccdigest_info *
+ wasm_alg_di(crypto_digest_alg_t alg)
+ {
+ 	switch (alg) {
+-	case CRYPTO_DIGEST_ALG_MD5:    return &ccmd5_wasm_di;
++	case CRYPTO_DIGEST_ALG_MD5:    return &ccmd5_ltc_di;
+ 	case CRYPTO_DIGEST_ALG_SHA1:   return &ccsha1_ltc_di;
+ 	case CRYPTO_DIGEST_ALG_SHA256: return &ccsha256_ltc_di;
+ 	case CRYPTO_DIGEST_ALG_SHA384: return &ccsha384_ltc_di;
+@@ -862,7 +688,7 @@ static struct crypto_functions wasm_crypto_funcs = {
+ 	.ccdigest_update_fn = wasm_ccdigest_update,
+ 	.ccdigest_final_fn = wasm_ccdigest_final,
+ 	.ccdigest_fn = wasm_ccdigest,
+-	.ccmd5_di = &ccmd5_wasm_di,
++	.ccmd5_di = &ccmd5_ltc_di,
+ 	.ccsha1_di = &ccsha1_ltc_di,
+ 	.ccsha256_di = &ccsha256_ltc_di,
+ 	.ccsha384_di = &ccsha384_ltc_di,
+-- 
+2.53.0
+

@@ -12,9 +12,19 @@ the kernel run ordinary macOS programs, and turns the kernel into a Go module.
 
 | Directory | Applies to | What |
 | --- | --- | --- |
-| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | Threads' TSD base, the wall clock, the commpage, the memory behind kernel addresses, and files and FIFOs of the root file system |
+| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, and files and FIFOs of the root file system |
 | `patches/libpthread/` | libpthread-539's kernel half | Threads of 64-bit programs |
-| `patches/kwemu/` | kwemu, the AArch64 processor of [pithings/unkernel](https://github.com/pithings/unkernel) the guest's programs run on | `TPIDRRO_EL0`, and the LDAPR, LDAPUR and STLUR instructions |
+| `patches/corecrypto/` | [Vali0004/corecrypto](https://github.com/Vali0004/corecrypto) | What XNU needs of it, on wasm64 |
+
+Before that, `scripts/prepare-xnu.sh` puts that MPL-2.0 implementation of
+corecrypto in the place of Apple's, which may not be redistributed.
+
+## The processor
+
+The kernel does not hold an emulator for its programs, which are arm64 ones.
+It imports a processor from its host, the module `guest_cpu`:
+`osfmk/wasm/guest_cpu.h` in the patched sources describes the four functions.
+[go-macos](https://github.com/goccy/go-macos) has one in Go.
 
 ## Building
 
@@ -26,7 +36,7 @@ them on Ubuntu 24.04.
 ```sh
 make kernel      # fetch and patch the sources, and build the kernel
 make initrd      # build the root file system: shells and BusyBox
-make smoke       # boot them in Node and run some programs
+make smoke       # boot them in Node, up to the first program
 make bundle      # translate the kernel into the Go module build/xnuwasm2go
 make link-check  # link a program against the module for every target
 ```
@@ -40,7 +50,8 @@ yourself, and `build/xnuwasm2go` before translating again.
 
 This repository's own code is under the MIT license (`LICENSE`). Each
 patch is under the license of what it changes: APSL-2.0 in `patches/xnu` and
-`patches/libpthread`, GPL-2.0-or-later in `patches/kwemu`.
+`patches/libpthread`, MPL-2.0 in `patches/corecrypto`.
+`corecrypto/ccdrbg_nisthmac.c` is PureDarwin's, MPL-2.0 or BSD-2-Clause.
 
 What the build makes is not covered by that, and this repository does not
 distribute it. [THIRD-PARTY.md](THIRD-PARTY.md) lists what it is made of; read
