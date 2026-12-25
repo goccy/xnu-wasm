@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:42:11 +0900
+Subject: [PATCH] wasm: fill in the commpage fields arm64 programs read
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/wasm/commpage.c | 15 +++++----------
+ 1 file changed, 5 insertions(+), 10 deletions(-)
+
+diff --git a/osfmk/wasm/commpage.c b/osfmk/wasm/commpage.c
+index bedc75f..23533bd 100644
+--- a/osfmk/wasm/commpage.c
++++ b/osfmk/wasm/commpage.c
+@@ -114,11 +114,9 @@ commpage_populate(void)
+ 	commpage_kernel_ro_addr = kernel_ro_data_addr;
+ 	commPagePtr = (vm_address_t) _COMM_PAGE_BASE_ADDRESS;
+ 
+-#if __arm64__
+ 	commpage_text64_location = user_text_addr;
+ 	bcopy(_COMM_PAGE64_SIGNATURE_STRING, (void *)(_COMM_PAGE_SIGNATURE + _COMM_PAGE_RW_OFFSET),
+ 	    MIN(_COMM_PAGE_SIGNATURELEN, strlen(_COMM_PAGE64_SIGNATURE_STRING)));
+-#endif
+ 
+ 	*((uint16_t*)(_COMM_PAGE_VERSION + _COMM_PAGE_RW_OFFSET)) = (uint16_t) _COMM_PAGE_THIS_VERSION;
+ 
+@@ -155,12 +153,11 @@ commpage_populate(void)
+ 	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
+ 	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
+ 
+-#if __arm64__
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+-	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+-#endif /* __arm64__ */
++	/* User maps have the kernel's page size: kwemu's page tables are 4 KiB. */
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
+ 
+ 	commpage_update_timebase();
+ 	commpage_update_mach_continuous_time(0);
+@@ -903,9 +900,7 @@ commpage_init_cpu_capabilities( void )
+ 
+ 	bits |= kHasVfp;
+ 
+-#if defined(__arm64__)
+ 	bits |= kHasFMA;
+-#endif
+ 	bits |= kHasEvent;
+ #ifdef __arm64__
+ 	commpage_init_arm_optional_features(&bits);
+-- 
+2.53.0
+

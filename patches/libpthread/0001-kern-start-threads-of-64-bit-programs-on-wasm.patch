@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:42:11 +0900
+Subject: [PATCH] kern: start threads of 64-bit programs on wasm
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ kern/kern_support.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kern/kern_support.c b/kern/kern_support.c
+index a435549..0ae0413 100644
+--- a/kern/kern_support.c
++++ b/kern/kern_support.c
+@@ -346,7 +346,7 @@ _bsdthread_create(struct proc *p,
+ 	}
+ #elif defined(__arm__) || (defined(__arm64__) || defined(__wasm__))
+ 	if (proc_is64bit_data(p)) {
+-#ifdef __arm64__
++#if (defined(__arm64__) || defined(__wasm__))
+ 		arm_thread_state64_t state = {
+ 			.pc   = (uint64_t)pthread_kern->proc_get_threadstart(p),
+ 			.x[0] = (uint64_t)user_pthread,
+-- 
+2.53.0
+

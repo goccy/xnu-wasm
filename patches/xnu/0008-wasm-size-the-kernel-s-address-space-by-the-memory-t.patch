@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:57:17 +0900
+Subject: [PATCH] wasm: size the kernel's address space by the memory the
+ initrd leaves
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/kern/zalloc.c         | 2 +-
+ osfmk/vm/vm_compressor.c    | 2 +-
+ osfmk/vm/vm_kern.c          | 8 ++++----
+ osfmk/vm/vm_page_internal.h | 5 +++--
+ osfmk/wasm/pmap.c           | 7 ++++---
+ 5 files changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index f3a9103..b73963d 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -182,7 +182,7 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+  */
+ #define ZONE_MAP_VA_SIZE_CLAIM  (24ULL << 30)  /* clamped by wasm_kmem_claim_size() */
+ #undef  ZONE_MAP_VA_SIZE
+-#define ZONE_MAP_VA_SIZE        ((vm_size_t)((virtual_space_end / 4) & ~((1ULL << 20) - 1)))
++#define ZONE_MAP_VA_SIZE        ((vm_size_t)((VM_KERNEL_SPACE_SIZE / 4) & ~((1ULL << 20) - 1)))
+ #else
+ #define ZONE_MAP_VA_SIZE_CLAIM  ZONE_MAP_VA_SIZE
+ #endif
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 5c432ab..bc075dd 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -893,7 +893,7 @@ vm_compressor_set_size(void)
+ 	 * Kernel VA is physical memory: the pool's address range comes out of
+ 	 * it (vm_kern.c's wasm_kmem_claim_size() gives "compressor" an eighth).
+ 	 */
+-	compressor_pool_size = MIN(compressor_pool_size, (virtual_space_end / 16) & ~((uint64_t)(1 << 20) - 1));
++	compressor_pool_size = MIN(compressor_pool_size, (VM_KERNEL_SPACE_SIZE / 16) & ~((uint64_t)(1 << 20) - 1));
+ #endif
+ 
+ 	c_seg_max_pages = (c_seg_bufsize / PAGE_SIZE);
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 279e93d..8065f39 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2932,9 +2932,9 @@ wasm_kmem_claim_size(const char *name, vm_map_size_t size)
+ {
+ 	vm_map_size_t cap;
+ 
+-	cap = strcmp(name, "zones") == 0 ? virtual_space_end / 4 :
+-	    strcmp(name, "compressor") == 0 ? virtual_space_end / 8 :
+-	    virtual_space_end / 32;
++	cap = strcmp(name, "zones") == 0 ? VM_KERNEL_SPACE_SIZE / 4 :
++	    strcmp(name, "compressor") == 0 ? VM_KERNEL_SPACE_SIZE / 8 :
++	    VM_KERNEL_SPACE_SIZE / 32;
+ 	cap &= ~((vm_map_size_t)(1 << 20) - 1);
+ 	return MIN(size, cap);
+ }
+@@ -3172,7 +3172,7 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	ptr_range_size = free_size / (kmem_ptr_ranges * 2 + 1);
+ #if defined(__wasm__)
+ 	/* Address space is memory here, and kwramfs keeps files in the data range. */
+-	ptr_range_size = free_size / 16;
++	ptr_range_size = MIN(ptr_range_size, MAX(free_size / 16, 8u << 20));
+ #endif /* defined(__wasm__) */
+ 	ptr_range_size = round_page(ptr_range_size);
+ 
+diff --git a/osfmk/vm/vm_page_internal.h b/osfmk/vm/vm_page_internal.h
+index cc2dd20..5c8346f 100644
+--- a/osfmk/vm/vm_page_internal.h
++++ b/osfmk/vm/vm_page_internal.h
+@@ -1031,8 +1031,9 @@ extern boolean_t        vm_page_is_relocatable(
+ 	vm_relocate_reason_t reloc_reason);
+ 
+ #if __wasm__
+-/* end of the kernel's address space */
+-extern vm_offset_t      virtual_space_end;
++/* the kernel's address space */
++extern vm_offset_t      virtual_space_start, virtual_space_end;
++#define VM_KERNEL_SPACE_SIZE    (virtual_space_end - virtual_space_start)
+ 
+ /*
+  * Kernel virtual addresses are physical addresses: the page at each address of
+diff --git a/osfmk/wasm/pmap.c b/osfmk/wasm/pmap.c
+index 70ead7f..0ea551c 100644
+--- a/osfmk/wasm/pmap.c
++++ b/osfmk/wasm/pmap.c
+@@ -231,11 +231,12 @@ void
+ pmap_virtual_space(vm_offset_t *startp, vm_offset_t *endp)
+ {
+ 	/*
+-	 * Half of memory is the kernel's address space; the pages behind it back
+-	 * nothing else (vm_page_is_kernel_backing()).
++	 * Half of what the kernel image and the initrd leave of memory is the
++	 * kernel's address space; the pages behind it back nothing else
++	 * (vm_page_is_kernel_backing()).
+ 	 */
+ 	*startp = avail_start;
+-	*endp = trunc_page(mem_size / 2);
++	*endp = trunc_page(avail_start + (avail_end - avail_start) / 2);
+ }
+ 
+ boolean_t
+-- 
+2.53.0
+

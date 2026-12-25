@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:54:10 +0900
+Subject: [PATCH] kwramfs: support FIFOs and wait for memory when adding a name
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/miscfs/kwramfs/kwramfs.c | 67 ++++++++++++++++++++++++++++--------
+ 1 file changed, 53 insertions(+), 14 deletions(-)
+
+diff --git a/bsd/miscfs/kwramfs/kwramfs.c b/bsd/miscfs/kwramfs/kwramfs.c
+index 1cb0545..d562047 100644
+--- a/bsd/miscfs/kwramfs/kwramfs.c
++++ b/bsd/miscfs/kwramfs/kwramfs.c
+@@ -106,6 +106,7 @@ static uint64_t kwr_next_ino = 2;
+ static vfstable_t kwr_vfstable;
+ 
+ static int (**kwr_vnodeop_p)(void *);
++static int (**kwr_fifoop_p)(void *);
+ 
+ #define VTOK(vp)        ((struct kwr_node *)vnode_fsnode(vp))
+ #define MPTOK(mp)       ((struct kwr_mount *)vfs_fsprivate(mp))
+@@ -399,15 +400,14 @@ kwr_dir_find(struct kwr_node *dp, const char *name, size_t len)
+ 
+ /* kwr_lock held for a published mount. The initrd tree is still private. */
+ static int
+-kwr_dir_add_entry(struct kwr_node *dp, const char *name, size_t len, struct kwr_node *np,
+-    zalloc_flags_t flags)
++kwr_dir_add(struct kwr_node *dp, const char *name, size_t len, struct kwr_node *np)
+ {
+ 	struct kwr_dirent *de;
+ 
+ 	if (len == 0 || len > KWR_MAXNAME) {
+ 		return len ? ENAMETOOLONG : EINVAL;
+ 	}
+-	de = kalloc_data(sizeof(*de) + len + 1, flags);
++	de = kalloc_data(sizeof(*de) + len + 1, Z_WAITOK);
+ 	if (de == NULL) {
+ 		return ENOSPC;
+ 	}
+@@ -426,12 +426,6 @@ kwr_dir_add_entry(struct kwr_node *dp, const char *name, size_t len, struct kwr_
+ 	return 0;
+ }
+ 
+-static int
+-kwr_dir_add(struct kwr_node *dp, const char *name, size_t len, struct kwr_node *np)
+-{
+-	return kwr_dir_add_entry(dp, name, len, np, Z_NOWAIT);
+-}
+-
+ /* kwr_lock held; the entry's node loses a link */
+ static void
+ kwr_dir_remove(struct kwr_node *dp, struct kwr_dirent *de)
+@@ -501,7 +495,7 @@ kwr_vnode_get(mount_t mp, struct kwr_node *np, vnode_t dvp,
+ 	vfsp.vnfs_str = KWR_NAME;
+ 	vfsp.vnfs_dvp = dvp;
+ 	vfsp.vnfs_fsnode = np;
+-	vfsp.vnfs_vops = kwr_vnodeop_p;
++	vfsp.vnfs_vops = np->n_type == VFIFO ? kwr_fifoop_p : kwr_vnodeop_p;
+ 	vfsp.vnfs_markroot = (np == MPTOK(mp)->km_root);
+ 	vfsp.vnfs_rdev = np->n_rdev;
+ 	vfsp.vnfs_filesize = np->n_size;
+@@ -1377,6 +1371,23 @@ kwr_vnop_blockmap(__unused struct vnop_blockmap_args *ap)
+ 	return ENOTSUP;
+ }
+ 
++static int
++kwr_fifo_read(struct vnop_read_args *ap)
++{
++	kwr_touch(&VTOK(ap->a_vp)->n_atime);
++	return fifo_read(ap);
++}
++
++static int
++kwr_fifo_write(struct vnop_write_args *ap)
++{
++	struct kwr_node *np = VTOK(ap->a_vp);
++
++	kwr_touch(&np->n_mtime);
++	np->n_ctime = np->n_mtime;
++	return fifo_write(ap);
++}
++
+ static const struct vnodeopv_entry_desc kwr_vnodeop_entries[] = {
+ 	{ &vnop_default_desc, (VOPFUNC)vn_default_error },
+ 	{ &vnop_lookup_desc, (VOPFUNC)kwr_vnop_lookup },
+@@ -1423,6 +1434,34 @@ static struct vnodeopv_desc kwr_vnodeop_opv_desc = {
+ 	&kwr_vnodeop_p, (struct vnodeopv_entry_desc *)kwr_vnodeop_entries
+ };
+ 
++static const struct vnodeopv_entry_desc kwr_fifoop_entries[] = {
++	{ &vnop_default_desc, (VOPFUNC)vn_default_error },
++	{ &vnop_open_desc, (VOPFUNC)fifo_open },
++	{ &vnop_close_desc, (VOPFUNC)fifo_close },
++	{ &vnop_access_desc, (VOPFUNC)kwr_vnop_nop },
++	{ &vnop_getattr_desc, (VOPFUNC)kwr_vnop_getattr },
++	{ &vnop_setattr_desc, (VOPFUNC)kwr_vnop_setattr },
++	{ &vnop_read_desc, (VOPFUNC)kwr_fifo_read },
++	{ &vnop_write_desc, (VOPFUNC)kwr_fifo_write },
++	{ &vnop_ioctl_desc, (VOPFUNC)fifo_ioctl },
++	{ &vnop_select_desc, (VOPFUNC)fifo_select },
++	{ &vnop_revoke_desc, (VOPFUNC)nop_revoke },
++	{ &vnop_fsync_desc, (VOPFUNC)kwr_vnop_nop },
++	{ &vnop_inactive_desc, (VOPFUNC)kwr_vnop_inactive },
++	{ &vnop_reclaim_desc, (VOPFUNC)kwr_vnop_reclaim },
++	{ &vnop_pathconf_desc, (VOPFUNC)fifo_pathconf },
++	{ &vnop_advlock_desc, (VOPFUNC)err_advlock },
++	{ &vnop_getxattr_desc, (VOPFUNC)kwr_vnop_getxattr },
++	{ &vnop_setxattr_desc, (VOPFUNC)kwr_vnop_setxattr },
++	{ &vnop_removexattr_desc, (VOPFUNC)kwr_vnop_removexattr },
++	{ &vnop_listxattr_desc, (VOPFUNC)kwr_vnop_listxattr },
++	{ NULL, NULL }
++};
++
++static struct vnodeopv_desc kwr_fifoop_opv_desc = {
++	&kwr_fifoop_p, (struct vnodeopv_entry_desc *)kwr_fifoop_entries
++};
++
+ #pragma mark the initrd
+ 
+ static uint64_t
+@@ -1473,7 +1512,7 @@ kwr_cpio_dir(struct kwr_mount *km, const char *path, size_t len, const char **le
+ 			struct kwr_dirent *de = kwr_dir_find(dp, path + i, j - i);
+ 			if (de == NULL) {
+ 				struct kwr_node *np = kwr_node_alloc(km, VDIR, 0755, 0, 0);
+-				if (kwr_dir_add_entry(dp, path + i, j - i, np, Z_WAITOK)) {
++				if (kwr_dir_add(dp, path + i, j - i, np)) {
+ 					kwr_node_free(km, np);
+ 					return NULL;
+ 				}
+@@ -1563,7 +1602,7 @@ kwr_cpio_load(struct kwr_mount *km, uint8_t *base, uint64_t size)
+ 			if (type == VCHR || type == VBLK) {
+ 				np->n_rdev = makedev(rmaj, rmin);
+ 			}
+-			int error = kwr_dir_add_entry(dp, leaf, leaflen, np, Z_WAITOK);
++			int error = kwr_dir_add(dp, leaf, leaflen, np);
+ 			if (error) {
+ 				kwr_node_free(km, np);
+ 				return error;
+@@ -1720,7 +1759,7 @@ static struct vfsops kwr_vfsops = {
+ static int
+ kwr_register(void)
+ {
+-	static struct vnodeopv_desc *descs[] = { &kwr_vnodeop_opv_desc, NULL };
++	static struct vnodeopv_desc *descs[] = { &kwr_vnodeop_opv_desc, &kwr_fifoop_opv_desc, NULL };
+ 	struct vfs_fsentry vfe;
+ 
+ 	if (kwr_vfstable) {
+@@ -1728,7 +1767,7 @@ kwr_register(void)
+ 	}
+ 	bzero(&vfe, sizeof(vfe));
+ 	vfe.vfe_vfsops = &kwr_vfsops;
+-	vfe.vfe_vopcnt = 1;
++	vfe.vfe_vopcnt = 2;
+ 	vfe.vfe_opvdescs = descs;
+ 	strlcpy(vfe.vfe_fsname, KWR_NAME, sizeof(vfe.vfe_fsname));
+ 	vfe.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM |
+-- 
+2.53.0
+

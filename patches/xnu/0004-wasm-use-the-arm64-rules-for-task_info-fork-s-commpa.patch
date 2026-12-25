@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:42:11 +0900
+Subject: [PATCH] wasm: use the arm64 rules for task_info, fork's commpage and
+ executable mappings
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/kern/task.c      | 4 ++--
+ osfmk/mach/task_info.h | 8 ++++----
+ osfmk/vm/vm_map.c      | 6 +++---
+ 3 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 2ac1afc..67cd3cd 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -5310,7 +5310,7 @@ task_info(
+ 	switch (flavor) {
+ 	case TASK_BASIC_INFO_32:
+ 	case TASK_BASIC2_INFO_32:
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ 	case TASK_BASIC_INFO_64:
+ #endif
+ 		{
+@@ -5349,7 +5349,7 @@ task_info(
+ 			break;
+ 		}
+ 
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ 	case TASK_BASIC_INFO_64_2:
+ 	{
+ 		task_basic_info_64_2_t  basic_info;
+diff --git a/osfmk/mach/task_info.h b/osfmk/mach/task_info.h
+index f657613..16411e3 100644
+--- a/osfmk/mach/task_info.h
++++ b/osfmk/mach/task_info.h
+@@ -112,7 +112,7 @@ typedef struct task_basic_info_32       *task_basic_info_32_t;
+ /* Don't use this, use MACH_TASK_BASIC_INFO instead */
+ struct task_basic_info_64 {
+ 	integer_t       suspend_count;  /* suspend count for task */
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ #if defined(KERNEL)
+ 	/* Compatibility with old 32-bit mach_vm_size_t */
+ 	natural_t       virtual_size;   /* virtual memory size (bytes) */
+@@ -134,7 +134,7 @@ struct task_basic_info_64 {
+ typedef struct task_basic_info_64       task_basic_info_64_data_t;
+ typedef struct task_basic_info_64       *task_basic_info_64_t;
+ 
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ 	#if defined(KERNEL)
+ /*
+  * Backwards-compatibility for old mach_vm*_t types.
+@@ -290,7 +290,7 @@ typedef struct task_dyld_info   *task_dyld_info_t;
+ #define TASK_DYLD_ALL_IMAGE_INFO_32     0       /* format value */
+ #define TASK_DYLD_ALL_IMAGE_INFO_64     1       /* format value */
+ 
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ 
+ /* Don't use this, use MACH_TASK_BASIC_INFO instead */
+ /* Compatibility for old 32-bit mach_vm_*_t */
+@@ -488,7 +488,7 @@ typedef gpu_energy_data *gpu_energy_data_t;
+ struct task_power_info_v2 {
+ 	task_power_info_data_t  cpu_energy;
+ 	gpu_energy_data gpu_energy;
+-#if defined(__arm__) || defined(__arm64__)
++#if defined(__arm__) || defined(__arm64__) || defined(__wasm__)
+ 	uint64_t                task_energy;
+ #endif /* defined(__arm__) || defined(__arm64__) */
+ 	uint64_t                task_ptime;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 15b069b..1093dab 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -4421,7 +4421,7 @@ vm_map_enter_mem_object(
+ 	cur_protection &= ~VM_PROT_IS_MASK;
+ 	max_protection &= ~VM_PROT_IS_MASK;
+ 
+-#if __arm64__
++#if __arm64__ || __wasm__
+ 	if (cur_protection & VM_PROT_EXECUTE) {
+ 		cur_protection |= VM_PROT_READ;
+ 		max_protection |= VM_PROT_READ;
+@@ -12958,9 +12958,9 @@ vm_map_fork(
+ 	vm_map_range_ex_unlock(ctx, &tmp_old_map);
+ after_loop:
+ 
+-#if defined(__arm64__)
++#if defined(__arm64__) || defined(__wasm__)
+ 	pmap_insert_commpage(new_map->pmap);
+-#endif /* __arm64__ */
++#endif /* __arm64__ || __wasm__ */
+ 
+ 	if (options & VM_MAP_FORK_CORPSE_FOOTPRINT) {
+ 		vm_map_corpse_footprint_collect_done(new_map);
+-- 
+2.53.0
+

@@ -1,1 +1,67 @@
 # xnu-wasm
+
+Builds Apple's XNU kernel for WebAssembly from source and translates it into
+Go with [wasm2go](https://github.com/goccy/wasm2go).
+
+The wasm64 port of XNU is
+[LakoMoor/xnu-unkernel](https://github.com/LakoMoor/xnu-unkernel)'s. This
+repository pins one commit of it, adds the patches of `patches/`, which let
+the kernel run ordinary macOS programs, and turns the kernel into a Go module.
+
+## What the patches change
+
+| Directory | Applies to | What |
+| --- | --- | --- |
+| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, and files and FIFOs of the root file system |
+| `patches/libpthread/` | libpthread-539's kernel half | Threads of 64-bit programs |
+| `patches/corecrypto/` | [Vali0004/corecrypto](https://github.com/Vali0004/corecrypto) | What XNU needs of it, on wasm64 |
+
+Before that, `scripts/prepare-xnu.sh` puts that MPL-2.0 implementation of
+corecrypto in the place of Apple's, which may not be redistributed.
+
+## The processor
+
+The kernel does not hold an emulator for its programs, which are arm64 ones.
+It imports a processor from its host, the module `guest_cpu`:
+`osfmk/wasm/guest_cpu.h` in the patched sources describes the four functions.
+[go-macos](https://github.com/goccy/go-macos) has one in Go.
+
+## Building
+
+Needed are git, Go, Python 3, Node 24, make, bison, flex, a C compiler, LLVM
+23.1.5 (clang, lld and the binary utilities; `LLVM` names their directory), Zig
+0.16.0 and Binaryen 133's `wasm-opt`. `.github/actions/toolchain` installs
+them on Ubuntu 24.04. With these versions of LLVM and Binaryen the kernel is
+the same, byte for byte, wherever it is built.
+
+```sh
+make kernel      # fetch and patch the sources, and build the kernel
+make initrd      # build the root file system: shells and BusyBox
+make smoke       # boot them in Node, up to the first program
+make release     # put the kernel together with its licenses and notices
+make bundle      # translate the kernel into the Go module build/xnuwasm2go
+make link-check  # link a program against the module for every target
+```
+
+`make bundle` takes about 20 minutes and 12 GB of memory. Everything is
+written to `build/`, and nothing in the Makefile deletes a directory: after a
+change of the patches or of the pinned commit, remove `build/_xnu-unkernel`
+yourself, and `build/release` or `build/xnuwasm2go` before making them again.
+
+## Releases
+
+A tag `v*` has CI build the kernel and publish it as `xnu-wasm.tar.gz`, with
+its licenses, the notices of all it was compiled from, and where its source
+code is. The root file system, which holds GPL programs, and the translation
+into Go are not published.
+
+## License
+
+This repository's own code is under the MIT license (`LICENSE`). Each
+patch is under the license of what it changes: APSL-2.0 in `patches/xnu` and
+`patches/libpthread`, MPL-2.0 in `patches/corecrypto`.
+`corecrypto/ccdrbg_nisthmac.c` is PureDarwin's, MPL-2.0 or BSD-2-Clause.
+
+What the build makes is not covered by that. [THIRD-PARTY.md](THIRD-PARTY.md)
+lists what it is made of; read the terms of those parts before you distribute
+what you built.

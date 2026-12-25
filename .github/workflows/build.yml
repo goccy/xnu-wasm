@@ -1,0 +1,73 @@
+name: build
+
+# Builds the kernel from source, boots it, puts a release together, translates
+# the kernel into Go and links a program against the translation. It uploads
+# nothing: release.yml publishes the kernel of a tag.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # The release the clang packages (apt.llvm.org's noble repository) are for.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space on the runner
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          preinstalled-runtimes: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # wasm2go compiles the translated code with this Go to take its
+      # assembly, so the Go version is an input of the translation.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - uses: ./.github/actions/toolchain
+
+      - name: Build the kernel
+        run: make kernel
+
+      - name: Build the root file system
+        run: make initrd
+
+      - name: Boot the kernel up to its first program
+        run: make smoke
+
+      - name: Put a release together
+        run: make release
+
+      - name: Translate the kernel into Go
+        run: make bundle && cat build/xnuwasm2go/kernel.sha256
+
+      - name: Link a program against the translation for every target
+        run: make link-check
+
+      - name: Show the kernel build's log
+        if: failure()
+        run: tail -n 100 build/_xnu-unkernel/build/kernel/logs/*.log

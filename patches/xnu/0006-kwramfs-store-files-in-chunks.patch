@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:48:46 +0900
+Subject: [PATCH] kwramfs: store files in chunks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/miscfs/kwramfs/kwramfs.c | 326 +++++++++++++++++++++++++++--------
+ 1 file changed, 251 insertions(+), 75 deletions(-)
+
+diff --git a/bsd/miscfs/kwramfs/kwramfs.c b/bsd/miscfs/kwramfs/kwramfs.c
+index c7c45ef..1cb0545 100644
+--- a/bsd/miscfs/kwramfs/kwramfs.c
++++ b/bsd/miscfs/kwramfs/kwramfs.c
+@@ -8,9 +8,10 @@
+  * kwramfs is populated from it at mountroot.  Mounted again ("mount -t
+  * kwramfs kwramfs /tmp") it is an empty tmpfs.
+  *
+- * Nodes live in the kernel heap; a file's data is one buffer, at first the
+- * file's bytes inside the initrd (copied on the first write).  Mapped files
+- * go through UBC: pagein and pageout copy between the buffer and the UPL's
++ * Nodes live in the kernel heap; a file's data is at first the file's bytes
++ * inside the initrd, and from the first write on a table of chunks, where a
++ * missing chunk is a hole.  Mapped files
++ * go through UBC: pagein and pageout copy between the data and the UPL's
+  * pages, which the kernel reaches at their physical address (kernel VA is
+  * physical memory on wasm).
+  *
+@@ -80,11 +81,14 @@ struct kwr_node {
+ 	uint32_t         n_dircount;
+ 	struct kwr_node *n_parent;
+ 	/* VREG, VLNK */
+-	uint8_t         *n_data;
++	const uint8_t   *n_initrd;      /* the data, until it is written to */
++	uint8_t        **n_chunks;      /* kwr_table_len(n_size) entries */
+ 	off_t            n_size;
+-	size_t           n_cap;         /* 0: n_data points into the initrd */
+ };
+ 
++#define KWR_CHUNK       (64 * 1024)
++#define KWR_MAXSIZE     ((off_t)1 << 34)
++
+ /* n_kflags */
+ #define KWR_VCREATING   0x1
+ #define KWR_VWANT       0x2
+@@ -137,80 +141,198 @@ kwr_node_alloc(struct kwr_mount *km, enum vtype type, mode_t mode, uid_t uid, gi
+ 	return np;
+ }
+ 
++static int kwr_own_data(struct kwr_mount *km, struct kwr_node *np);
++
++/* The number of chunks a file of size bytes spans. */
++static size_t
++kwr_chunk_count(off_t size)
++{
++	return (size_t)howmany(size, KWR_CHUNK);
++}
++
++/* The length of its chunk table: grown by doubling. */
++static size_t
++kwr_table_len(off_t size)
++{
++	size_t n = kwr_chunk_count(size);
++
++	return n <= 1 ? n : 1ul << flsll((long long)(n - 1));
++}
++
++/* The bytes allocated for chunk i of a file of size bytes: small files have a small chunk 0. */
++static size_t
++kwr_chunk_bytes(size_t i, off_t size)
++{
++	if (i > 0 || size > KWR_CHUNK / 2) {
++		return KWR_CHUNK;
++	}
++	return size <= 64 ? 64 : 1ul << flsll((long long)(size - 1));
++}
++
++static uint8_t *
++kwr_chunk_alloc(struct kwr_mount *km, size_t bytes)
++{
++	uint8_t *c = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
++
++	if (c != NULL && km) {
++		OSAddAtomic64((SInt64)bytes, (SInt64 *)&km->km_bytes);
++	}
++	return c;
++}
++
+ static void
+-kwr_node_free(struct kwr_mount *km, struct kwr_node *np)
++kwr_chunk_free(struct kwr_mount *km, uint8_t *c, size_t bytes)
+ {
+-	if (np->n_cap) {
+-		kfree_data(np->n_data, np->n_cap);
++	if (c != NULL) {
++		kfree_data(c, bytes);
+ 		if (km) {
+-			km->km_bytes -= np->n_cap;
++			OSAddAtomic64(-(SInt64)bytes, (SInt64 *)&km->km_bytes);
+ 		}
+ 	}
+-	if (km) {
+-		km->km_nodes--;
++}
++
++/*
++ * The data at off < n_size (NULL: a hole) and the contiguous bytes there.
++ * n_rwlock held.
++ */
++static const uint8_t *
++kwr_data_at(const struct kwr_node *np, off_t off, size_t *lenp)
++{
++	size_t i = (size_t)(off / KWR_CHUNK), o = (size_t)(off % KWR_CHUNK);
++
++	if (np->n_initrd) {
++		*lenp = (size_t)(np->n_size - off);
++		return np->n_initrd + off;
+ 	}
+-	lck_rw_destroy(&np->n_rwlock, &kwr_lck_grp);
+-	kfree_type(struct kwr_node, np);
++	*lenp = (size_t)MIN(np->n_size - off, (off_t)(KWR_CHUNK - o));
++	return np->n_chunks[i] ? np->n_chunks[i] + o : NULL;
+ }
+ 
+-/* Free a node nothing refers to any more.  kwr_lock held. */
+-static bool
+-kwr_node_unused(struct kwr_node *np)
++/* The same to write to, with the hole filled; NULL: no memory.  n_rwlock exclusive. */
++static uint8_t *
++kwr_writable_at(struct kwr_mount *km, struct kwr_node *np, off_t off, size_t *lenp)
+ {
+-	return np->n_vnode == NULLVP && !(np->n_kflags & KWR_VCREATING) &&
+-	       (np->n_type == VDIR ? np->n_nlink < 2 : np->n_nlink == 0);
++	size_t i = (size_t)(off / KWR_CHUNK), o = (size_t)(off % KWR_CHUNK);
++
++	*lenp = (size_t)MIN(np->n_size - off, (off_t)(KWR_CHUNK - o));
++	if (np->n_chunks[i] == NULL) {
++		np->n_chunks[i] = kwr_chunk_alloc(km, kwr_chunk_bytes(i, np->n_size));
++		if (np->n_chunks[i] == NULL) {
++			return NULL;
++		}
++	}
++	return np->n_chunks[i] + o;
++}
++
++/* Copy len bytes at off < n_size out of the file.  n_rwlock held. */
++static void
++kwr_copy_from(const struct kwr_node *np, off_t off, uint8_t *dst, size_t len)
++{
++	while (len > 0) {
++		size_t n;
++		const uint8_t *src = kwr_data_at(np, off, &n);
++
++		n = MIN(n, len);
++		if (src) {
++			memcpy(dst, src, n);
++		} else {
++			bzero(dst, n);
++		}
++		off += n;
++		dst += n;
++		len -= n;
++	}
+ }
+ 
+-/* Grow (or shrink) the data buffer to hold size bytes.  n_rwlock held exclusive. */
++/* Copy len bytes to off, all of it below n_size.  n_rwlock exclusive. */
++static int
++kwr_copy_to(struct kwr_mount *km, struct kwr_node *np, off_t off, const uint8_t *src, size_t len)
++{
++	while (len > 0) {
++		size_t n;
++		uint8_t *dst = kwr_writable_at(km, np, off, &n);
++
++		if (dst == NULL) {
++			return ENOSPC;
++		}
++		n = MIN(n, len);
++		memcpy(dst, src, n);
++		off += n;
++		src += n;
++		len -= n;
++	}
++	return 0;
++}
++
++/* Change the size of a file; what grows is a hole.  n_rwlock held exclusive. */
+ static int
+ kwr_resize(struct kwr_mount *km, struct kwr_node *np, off_t size)
+ {
+-	size_t cap;
+-	uint8_t *buf;
++	off_t old = np->n_size;
++	size_t old_len = kwr_table_len(old), len = kwr_table_len(size);
++	size_t old_first = kwr_chunk_bytes(0, old), first = kwr_chunk_bytes(0, size);
++	uint8_t **table = np->n_chunks, *chunk0 = NULL;
++	int error;
+ 
+-	if (size < 0 || size > (off_t)(1ULL << 34)) {
++	if (size < 0 || size > KWR_MAXSIZE) {
+ 		return EFBIG;
+ 	}
+-	if (np->n_cap == 0 && size <= np->n_size && size > 0) {
+-		/* still the initrd's bytes: shrinking needs no copy */
+-		np->n_size = size;
+-		return 0;
+-	}
+-	if (np->n_cap != 0 && (size_t)size <= np->n_cap) {
+-		if (size > np->n_size) {
+-			bzero(np->n_data + np->n_size, (size_t)(size - np->n_size));
++	if (np->n_initrd) {
++		if (size > old && (error = kwr_own_data(km, np))) {
++			return error;
+ 		}
+-		np->n_size = size;
+-		return 0;
++		if (size <= old) {
++			np->n_size = size;
++			if (size == 0) {
++				np->n_initrd = NULL;
++			}
++			return 0;
++		}
++		table = np->n_chunks;
+ 	}
+-	if (size == 0) {
+-		if (np->n_cap) {
+-			kfree_data(np->n_data, np->n_cap);
+-			km->km_bytes -= np->n_cap;
++
++	if (len > 0 && old > 0 && first != old_first && table[0]) {
++		chunk0 = kwr_chunk_alloc(km, first);
++		if (chunk0 == NULL) {
++			return ENOSPC;
++		}
++		memcpy(chunk0, table[0], MIN(first, old_first));
++	}
++	if (len != old_len) {
++		table = NULL;
++		if (len > 0) {
++			table = kalloc_type(uint8_t *, len, Z_WAITOK | Z_ZERO);
++			if (table == NULL) {
++				kwr_chunk_free(km, chunk0, first);
++				return ENOSPC;
++			}
++			memcpy(table, np->n_chunks, MIN(len, old_len) * sizeof(*table));
+ 		}
+-		np->n_data = NULL;
+-		np->n_cap = 0;
+-		np->n_size = 0;
+-		return 0;
+ 	}
+-	cap = MAX((size_t)size, np->n_cap * 2);
+-	cap = MAX(cap, 64);
+-	cap = round_page(cap) == cap || cap < PAGE_SIZE ? cap : round_page(cap);
+-	buf = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+-	if (buf == NULL) {
+-		return ENOSPC;
++	/* nothing fails from here on */
++	for (size_t i = kwr_chunk_count(size); i < kwr_chunk_count(old); i++) {
++		kwr_chunk_free(km, np->n_chunks[i], kwr_chunk_bytes(i, old));
++		if (i < len) {
++			table[i] = NULL;
++		}
+ 	}
+-	if (np->n_size) {
+-		memcpy(buf, np->n_data, (size_t)MIN(np->n_size, size));
++	if (chunk0) {
++		kwr_chunk_free(km, np->n_chunks[0], old_first);
++		table[0] = chunk0;
+ 	}
+-	if (np->n_cap) {
+-		kfree_data(np->n_data, np->n_cap);
+-		km->km_bytes -= np->n_cap;
++	if (len != old_len && old_len > 0) {
++		kfree_type(uint8_t *, old_len, np->n_chunks);
+ 	}
+-	np->n_data = buf;
+-	np->n_cap = cap;
++	np->n_chunks = table;
+ 	np->n_size = size;
+-	km->km_bytes += cap;
++	if (size > old && old % KWR_CHUNK) {
++		/* bytes an earlier, larger size left behind */
++		size_t i = (size_t)(old / KWR_CHUNK), o = (size_t)(old % KWR_CHUNK);
++
++		if (table[i]) {
++			bzero(table[i] + o, kwr_chunk_bytes(i, size) - o);
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -218,19 +340,45 @@ kwr_resize(struct kwr_mount *km, struct kwr_node *np, off_t size)
+ static int
+ kwr_own_data(struct kwr_mount *km, struct kwr_node *np)
+ {
+-	if (np->n_cap || np->n_size == 0) {
++	const uint8_t *data = np->n_initrd;
++	off_t size = np->n_size;
++	int error;
++
++	if (data == NULL) {
+ 		return 0;
+ 	}
+-	uint8_t *buf = kalloc_data((size_t)np->n_size, Z_WAITOK);
++	np->n_initrd = NULL;
++	np->n_size = 0;
++	error = kwr_resize(km, np, size);
++	if (error == 0) {
++		error = kwr_copy_to(km, np, 0, data, (size_t)size);
++	}
++	if (error) {
++		(void)kwr_resize(km, np, 0);
++		np->n_initrd = data;
++		np->n_size = size;
++	}
++	return error;
++}
+ 
+-	if (buf == NULL) {
+-		return ENOSPC;
++static void
++kwr_node_free(struct kwr_mount *km, struct kwr_node *np)
++{
++	np->n_initrd = NULL;
++	(void)kwr_resize(km, np, 0);
++	if (km) {
++		km->km_nodes--;
+ 	}
+-	memcpy(buf, np->n_data, (size_t)np->n_size);
+-	np->n_data = buf;
+-	np->n_cap = (size_t)np->n_size;
+-	km->km_bytes += np->n_cap;
+-	return 0;
++	lck_rw_destroy(&np->n_rwlock, &kwr_lck_grp);
++	kfree_type(struct kwr_node, np);
++}
++
++/* Free a node nothing refers to any more.  kwr_lock held. */
++static bool
++kwr_node_unused(struct kwr_node *np)
++{
++	return np->n_vnode == NULLVP && !(np->n_kflags & KWR_VCREATING) &&
++	       (np->n_type == VDIR ? np->n_nlink < 2 : np->n_nlink == 0);
+ }
+ 
+ #pragma mark directories
+@@ -496,7 +644,7 @@ kwr_make(vnode_t dvp, struct componentname *cnp, struct vnode_attr *vap,
+ 		lck_rw_lock_exclusive(&np->n_rwlock);
+ 		error = kwr_resize(km, np, (off_t)len);
+ 		if (error == 0) {
+-			memcpy(np->n_data, target, len);
++			error = kwr_copy_to(km, np, 0, (const uint8_t *)target, len);
+ 		}
+ 		lck_rw_unlock_exclusive(&np->n_rwlock);
+ 		if (error) {
+@@ -784,13 +932,16 @@ static int
+ kwr_vnop_readlink(struct vnop_readlink_args *ap)
+ {
+ 	struct kwr_node *np = VTOK(ap->a_vp);
++	size_t len;
++	const uint8_t *data;
+ 	int error;
+ 
+ 	if (np->n_type != VLNK) {
+ 		return EINVAL;
+ 	}
+ 	lck_rw_lock_shared(&np->n_rwlock);
+-	error = uiomove((caddr_t)np->n_data, (int)MIN(np->n_size, uio_resid(ap->a_uio)), ap->a_uio);
++	data = kwr_data_at(np, 0, &len);
++	error = uiomove((const char *)data, (int)MIN((user_ssize_t)len, uio_resid(ap->a_uio)), ap->a_uio);
+ 	lck_rw_unlock_shared(&np->n_rwlock);
+ 	return error;
+ }
+@@ -943,9 +1094,18 @@ kwr_vnop_read(struct vnop_read_args *ap)
+ 		(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+ 	}
+ 	lck_rw_lock_shared(&np->n_rwlock);
+-	if (off < np->n_size) {
+-		user_ssize_t n = MIN(uio_resid(uio), np->n_size - off);
+-		error = uiomove((caddr_t)(np->n_data + off), (int)n, uio);
++	while (error == 0 && uio_resid(uio) > 0 && off < np->n_size) {
++		static const uint8_t zeros[PAGE_SIZE];
++		size_t n;
++		const uint8_t *data = kwr_data_at(np, off, &n);
++
++		if (data == NULL) {
++			data = zeros;
++			n = MIN(n, sizeof(zeros));
++		}
++		n = (size_t)MIN((user_ssize_t)MIN(n, 1u << 30), uio_resid(uio));
++		error = uiomove((const char *)data, (int)n, uio);
++		off += n;
+ 	}
+ 	lck_rw_unlock_shared(&np->n_rwlock);
+ 	kwr_touch(&np->n_atime);
+@@ -959,7 +1119,7 @@ kwr_vnop_write(struct vnop_write_args *ap)
+ 	struct kwr_node *np = VTOK(vp);
+ 	struct kwr_mount *km = MPTOK(vnode_mount(vp));
+ 	uio_t uio = ap->a_uio;
+-	off_t off, end, old;
++	off_t start, off, end, old;
+ 	int error;
+ 
+ 	if (np->n_type == VDIR) {
+@@ -979,13 +1139,29 @@ kwr_vnop_write(struct vnop_write_args *ap)
+ 		return EINVAL;
+ 	}
+ 	uio_setoffset(uio, off);
++	start = off;
+ 	end = off + uio_resid(uio);
+ 	error = kwr_own_data(km, np);
+ 	if (error == 0 && end > np->n_size) {
+ 		error = kwr_resize(km, np, end);
+ 	}
+ 	if (error == 0 && end > off) {
+-		error = uiomove((caddr_t)(np->n_data + off), (int)(end - off), uio);
++		while (error == 0 && off < end) {
++			size_t n;
++			uint8_t *data = kwr_writable_at(km, np, off, &n);
++
++			if (data == NULL) {
++				error = ENOSPC;
++				break;
++			}
++			n = (size_t)MIN((off_t)n, end - off);
++			error = uiomove((caddr_t)data, (int)n, uio);
++			off = uio_offset(uio);
++		}
++		if (error && np->n_size > old) {
++			/* keep what was written */
++			(void)kwr_resize(km, np, MAX(old, off));
++		}
+ 		kwr_touch(&np->n_mtime);
+ 		np->n_ctime = np->n_mtime;
+ 	}
+@@ -993,8 +1169,8 @@ kwr_vnop_write(struct vnop_write_args *ap)
+ 	if (np->n_size != old) {
+ 		ubc_setsize(vp, np->n_size);
+ 	}
+-	if (error == 0 && end > off && ubc_pages_resident(vp)) {
+-		(void)ubc_msync(vp, trunc_page_64(off), round_page_64(end), NULL, UBC_INVALIDATE);
++	if (error == 0 && end > start && ubc_pages_resident(vp)) {
++		(void)ubc_msync(vp, trunc_page_64(start), round_page_64(end), NULL, UBC_INVALIDATE);
+ 	}
+ 	return error;
+ }
+@@ -1035,7 +1211,7 @@ kwr_vnop_pagein(struct vnop_pagein_args *ap)
+ 
+ 		if (o < np->n_size) {
+ 			n = (size_t)MIN((off_t)PAGE_SIZE, np->n_size - o);
+-			memcpy(page, np->n_data + o, n);
++			kwr_copy_from(np, o, page, n);
+ 		}
+ 		if (n < PAGE_SIZE) {
+ 			bzero(page + n, PAGE_SIZE - n);
+@@ -1076,7 +1252,7 @@ kwr_vnop_pageout(struct vnop_pageout_args *ap)
+ 			break;  /* past EOF: nothing to keep */
+ 		}
+ 		size_t n = (size_t)MIN((off_t)PAGE_SIZE, np->n_size - o);
+-		memcpy(np->n_data + o, kwr_upl_page(upl, (int)((pl_off + done) / PAGE_SIZE)), n);
++		error = kwr_copy_to(km, np, o, kwr_upl_page(upl, (int)((pl_off + done) / PAGE_SIZE)), n);
+ 	}
+ 	lck_rw_unlock_exclusive(&np->n_rwlock);
+ out:
+@@ -1381,7 +1557,7 @@ kwr_cpio_load(struct kwr_mount *km, uint8_t *base, uint64_t size)
+ 		} else {
+ 			np = kwr_node_alloc(km, type, mode, uid, gid);
+ 			if (type == VREG || type == VLNK) {
+-				np->n_data = base + data;       /* borrowed until written */
++				np->n_initrd = base + data;       /* borrowed until written */
+ 				np->n_size = (off_t)fsize;
+ 			}
+ 			if (type == VCHR || type == VBLK) {
+-- 
+2.53.0
+

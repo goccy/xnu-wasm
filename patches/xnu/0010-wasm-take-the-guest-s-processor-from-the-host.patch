@@ -1,0 +1,721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:47:20 +0900
+Subject: [PATCH] wasm: take the guest's processor from the host
+
+Guest code ran on kwemu, which was linked into the kernel. The host now
+runs it, behind the imports of wasm/guest_cpu.h: the kernel hands over a
+thread's registers and the root of its page tables, and gets an event. The
+registers include TPIDRRO_EL0, the TSD base, so that reading it is no trap.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm64/proc_reg.h           |  2 +-
+ osfmk/kern/backtrace.c           |  2 +-
+ osfmk/mach/wasm/vm_param.h       |  2 +-
+ osfmk/machine/cpu_capabilities.h |  2 +-
+ osfmk/wasm/commpage.c            |  2 +-
+ osfmk/wasm/context.c             |  6 +-
+ osfmk/wasm/copyio.c              |  2 +-
+ osfmk/wasm/guest_cpu.h           | 91 +++++++++++++++++++++++++++++
+ osfmk/wasm/machdep.c             |  2 +-
+ osfmk/wasm/machine_cpuid.h       |  2 +-
+ osfmk/wasm/machine_misc.c        |  2 +-
+ osfmk/wasm/pmap.c                | 26 +++------
+ osfmk/wasm/pmap.h                | 10 ++--
+ osfmk/wasm/status.c              |  2 +-
+ osfmk/wasm/stubs.c               |  2 +-
+ osfmk/wasm/thread.h              | 10 ++--
+ osfmk/wasm/trap.c                | 99 ++++++++++++--------------------
+ osfmk/wasm/wasi.h                |  2 +-
+ 18 files changed, 161 insertions(+), 105 deletions(-)
+ create mode 100644 osfmk/wasm/guest_cpu.h
+
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 1091279..21c4cc4 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -254,7 +254,7 @@
+ #elif defined (__wasm__)
+ 
+ /*
+- * The wasm machine: user code is AArch64 EL0 under kwemu; the register
++ * The wasm machine: user code is AArch64 EL0, emulated by the host; the register
+  * formats below describe that guest, there is no hardware behind them.
+  */
+ #define MMU_I_CLINE 6
+diff --git a/osfmk/kern/backtrace.c b/osfmk/kern/backtrace.c
+index e1dd0f5..26be1a6 100644
+--- a/osfmk/kern/backtrace.c
++++ b/osfmk/kern/backtrace.c
+@@ -500,7 +500,7 @@ backtrace_user(uintptr_t *bt, unsigned int max_frames,
+ 
+ #elif defined(__wasm__)
+ 
+-	// User code is AArch64 on kwemu, saved as on arm64.
++	// User code is AArch64, saved as on arm64.
+ 	struct arm_saved_state *state = get_user_regs(thread);
+ 	if (!state) {
+ 		error = EINVAL;
+diff --git a/osfmk/mach/wasm/vm_param.h b/osfmk/mach/wasm/vm_param.h
+index 8682f87..0f89ba7 100644
+--- a/osfmk/mach/wasm/vm_param.h
++++ b/osfmk/mach/wasm/vm_param.h
+@@ -4,7 +4,7 @@
+  *
+  * Virtual memory parameters of the wasm kernel.
+  *
+- * User space is Darwin/arm64 with 4 KiB pages (kwemu's Sv48 tables) and
++ * User space is Darwin/arm64 with 4 KiB pages (Sv48 tables) and
+  * arm64's MacOSX address-space limit.  The kernel runs in wasm linear
+  * memory without an MMU: kernel virtual addresses are linear addresses,
+  * equal to physical ones, and lie below 4 GiB.
+diff --git a/osfmk/machine/cpu_capabilities.h b/osfmk/machine/cpu_capabilities.h
+index 5333104..f1c3a0b 100644
+--- a/osfmk/machine/cpu_capabilities.h
++++ b/osfmk/machine/cpu_capabilities.h
+@@ -34,7 +34,7 @@
+ #if defined (__i386__) || defined (__x86_64__)
+ #include "i386/cpu_capabilities.h"
+ #elif defined (__arm__) || defined (__arm64__) || defined (__wasm__)
+-/* wasm: the commpage is part of the arm64 user ABI that kwemu runs */
++/* wasm: the commpage is part of the arm64 user ABI */
+ #include "arm/cpu_capabilities.h"
+ #else
+ #error architecture not supported
+diff --git a/osfmk/wasm/commpage.c b/osfmk/wasm/commpage.c
+index 23533bd..09e5448 100644
+--- a/osfmk/wasm/commpage.c
++++ b/osfmk/wasm/commpage.c
+@@ -153,7 +153,7 @@ commpage_populate(void)
+ 	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
+ 	*((uint8_t*)(_COMM_PAGE_KERNEL_PAGE_SHIFT + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
+ 
+-	/* User maps have the kernel's page size: kwemu's page tables are 4 KiB. */
++	/* User maps have the kernel's page size: pmap's tables are 4 KiB. */
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift;
+diff --git a/osfmk/wasm/context.c b/osfmk/wasm/context.c
+index 05b9d9e..e453218 100644
+--- a/osfmk/wasm/context.c
++++ b/osfmk/wasm/context.c
+@@ -197,7 +197,6 @@ machine_thread_create(thread_t thread, task_t task, bool first_thread)
+ 	}
+ 	thread->machine.wasm_flags = 0;
+ 	thread->machine.preemption_count = 0;
+-	thread->machine.cthread_self = 0;
+ 	thread->machine.exception_trace_code = 0;
+ 	thread->machine.continuation = NULL;
+ 	thread->machine.DebugData = NULL;
+@@ -206,7 +205,7 @@ machine_thread_create(thread_t thread, task_t task, bool first_thread)
+ 	bzero(&thread->machine.perfctrl_state, sizeof(thread->machine.perfctrl_state));
+ 
+ 	if (task != kernel_task) {
+-		/* only 64-bit user code: kwemu runs A64 */
++		/* only 64-bit user code: the guest's processor runs A64 */
+ 		arm_context_t *ctx = zalloc_flags(user_ss_zone, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
+ 		thread->machine.contextData = ctx;
+@@ -261,12 +260,11 @@ machine_thread_set_tsd_base(thread_t thread, mach_vm_offset_t tsd_base)
+ 	if (get_threadtask(thread) == kernel_task) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+-	/* TPIDRRO_EL0 on hardware; MRS of it is emulated (wasm_user_loop) */
+ 	thread->machine.cthread_self = tsd_base;
+ 	return KERN_SUCCESS;
+ }
+ 
+-/* No hardware debug registers under kwemu: the state is kept, not loaded. */
++/* The guest's processor has no debug registers: the state is kept, not loaded. */
+ void
+ arm_debug_set(arm_debug_state_t *debug_state)
+ {
+diff --git a/osfmk/wasm/copyio.c b/osfmk/wasm/copyio.c
+index 5e3f74d..64247ba 100644
+--- a/osfmk/wasm/copyio.c
++++ b/osfmk/wasm/copyio.c
+@@ -3,7 +3,7 @@
+  * SPDX-License-Identifier: APSL-2.0
+  *
+  * Copies between the kernel and user space.  The kernel cannot address
+- * user memory (it lives behind kwemu's page tables), so each user page is
++ * user memory (it lives behind the task's page tables), so each user page is
+  * translated in software: walk the task's pmap, fault the page in with
+  * vm_fault() if the mapping is missing or too weak, then copy from or to
+  * its physical address, which the kernel can reach directly.  A thread of
+diff --git a/osfmk/wasm/guest_cpu.h b/osfmk/wasm/guest_cpu.h
+new file mode 100644
+index 0000000..3cce860
+--- /dev/null
++++ b/osfmk/wasm/guest_cpu.h
+@@ -0,0 +1,91 @@
++/*
++ * Copyright (c) 2026 goccy
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * The processor user space runs on: an AArch64 one the host emulates.  The
++ * kernel gives it a thread's registers and the page tables of its task, and
++ * gets it back with an event, as a processor takes an exception from EL0.
++ *
++ * The host imports are of the module "guest_cpu".  Addresses are the
++ * kernel's own, which are physical addresses (wasm/pmap.h).
++ */
++#ifndef _WASM_GUEST_CPU_H_
++#define _WASM_GUEST_CPU_H_
++
++#include <stdint.h>
++
++/* What a thread has in user mode (EL0).  The host knows the offsets. */
++struct guest_regs {
++	uint64_t x[31];
++	uint64_t sp;
++	uint64_t pc;
++	uint64_t tpidr_el0;
++	uint64_t tpidrro_el0;           /* read-only at EL0: the TSD base */
++	uint32_t nzcv;                  /* bits 31 to 28 */
++	uint32_t fpcr;
++	uint32_t fpsr;
++	uint32_t reserved[3];
++	uint64_t v[32][2];              /* low half first */
++};
++
++_Static_assert(__builtin_offsetof(struct guest_regs, pc) == 256, "guest_regs.pc");
++_Static_assert(__builtin_offsetof(struct guest_regs, tpidrro_el0) == 272, "guest_regs.tpidrro_el0");
++_Static_assert(__builtin_offsetof(struct guest_regs, nzcv) == 280, "guest_regs.nzcv");
++_Static_assert(__builtin_offsetof(struct guest_regs, v) == 304, "guest_regs.v");
++_Static_assert(sizeof(struct guest_regs) == 816, "guest_regs");
++
++/* Why guest code stopped. */
++enum guest_event_kind {
++	GUEST_EVENT_TIMER = 0,          /* it ran the instructions it was given */
++	GUEST_EVENT_INTERRUPT = 1,      /* the interrupt word is not 0 */
++	GUEST_EVENT_SVC = 2,            /* pc is past the SVC */
++	/* In the others pc is at the instruction. */
++	GUEST_EVENT_FAULT = 3,          /* no page for the access, or one that does not allow it */
++	GUEST_EVENT_UNDEFINED = 4,      /* the processor does not have it, or not at EL0 */
++	GUEST_EVENT_BREAKPOINT = 5,     /* BRK */
++	GUEST_EVENT_MISALIGNED = 6,     /* pc, or an access that has to be aligned */
++};
++
++enum guest_access {
++	GUEST_ACCESS_READ = 0,
++	GUEST_ACCESS_WRITE = 1,
++	GUEST_ACCESS_EXECUTE = 2,
++};
++
++struct guest_event {
++	uint64_t address;               /* of the access (FAULT, MISALIGNED) */
++	uint32_t access;                /* enum guest_access (FAULT) */
++	uint32_t instruction;           /* the word at pc (UNDEFINED, BREAKPOINT) */
++};
++
++#define __guest_cpu_import(name) \
++	__attribute__((import_module("guest_cpu"), import_name(#name)))
++
++/*
++ * The word that stops guest code when it is not 0.  Guest code runs only
++ * after this.
++ */
++__guest_cpu_import(set_interrupt_word)
++void guest_cpu_set_interrupt_word(volatile uint32_t *word);
++
++/*
++ * Run guest code from regs, at most budget instructions, until an event;
++ * regs then has the registers at it.  The exclusive monitor is open at the
++ * start, as after an exception return.
++ */
++__guest_cpu_import(run)
++uint32_t guest_cpu_run(struct guest_regs *regs, uint64_t budget, struct guest_event *event);
++
++/* The root table of the address space guest code runs in; 0 is none. */
++__guest_cpu_import(set_root)
++void guest_cpu_set_root(uint64_t root);
++
++/*
++ * Forget the translations of the addresses from start to end, of the
++ * current address space, and the code read through them.  A page table entry
++ * that was valid and is made to allow less, or other memory, needs this.
++ */
++__guest_cpu_import(flush)
++void guest_cpu_flush(uint64_t start, uint64_t end);
++
++#endif /* _WASM_GUEST_CPU_H_ */
+diff --git a/osfmk/wasm/machdep.c b/osfmk/wasm/machdep.c
+index 979a245..dfd6d0b 100644
+--- a/osfmk/wasm/machdep.c
++++ b/osfmk/wasm/machdep.c
+@@ -10,7 +10,7 @@
+  * "Interrupts" are the host's bits in wasm_host_irqs and the timer
+  * deadline.  Nothing can interrupt Wasm code, so they are taken at the
+  * points where the kernel lets them in: when it enables interrupts, when
+- * guest code stops (kwemu returns), and in the idle loop.
++ * guest code stops (guest_cpu_run() returns), and in the idle loop.
+  */
+ #include <mach/mach_types.h>
+ #include <kern/timer_call.h>
+diff --git a/osfmk/wasm/machine_cpuid.h b/osfmk/wasm/machine_cpuid.h
+index cb732bb..f0f87ce 100644
+--- a/osfmk/wasm/machine_cpuid.h
++++ b/osfmk/wasm/machine_cpuid.h
+@@ -2,7 +2,7 @@
+  * Copyright (c) 2026 xnu-unkernel contributors
+  * SPDX-License-Identifier: APSL-2.0
+  *
+- * The guest is AArch64 (kwemu): the arm CPU identification types.
++ * The guest is AArch64 (wasm/guest_cpu.h): the arm CPU identification types.
+  */
+ #ifndef _WASM_MACHINE_CPUID_H_
+ #define _WASM_MACHINE_CPUID_H_
+diff --git a/osfmk/wasm/machine_misc.c b/osfmk/wasm/machine_misc.c
+index 0fff04d..1bd25f5 100644
+--- a/osfmk/wasm/machine_misc.c
++++ b/osfmk/wasm/machine_misc.c
+@@ -21,7 +21,7 @@
+ 
+ #pragma mark CPU identification
+ 
+-/* kwemu: an ARMv8.0-A EL0 with FP and AdvSIMD; implementer 0 (software) */
++/* the guest's processor: an ARMv8.0-A EL0 with FP and AdvSIMD; implementer 0 (software) */
+ static arm_cpu_info_t wasm_cpuid = {
+ 	.arm_info = {
+ 		.arm_implementor = 0,
+diff --git a/osfmk/wasm/pmap.c b/osfmk/wasm/pmap.c
+index 0ea551c..497643b 100644
+--- a/osfmk/wasm/pmap.c
++++ b/osfmk/wasm/pmap.c
+@@ -15,9 +15,9 @@
+  * copied in, and copied back to P when the mapping goes away; while it
+  * exists phystokv(P) is V, so the kernel's physical accesses see one copy.
+  *
+- * User pmaps are real page tables, walked by kwemu (the AArch64 EL0
++ * User pmaps are real page tables, walked by the host (the AArch64 EL0
+  * emulator) like hardware: the RISC-V Sv48 format, 4 KiB pages, 4 levels,
+- * physical address == linear address (kw_cpu.phys_base 0).  kwemu never
++ * physical address == linear address.  The host never
+  * writes a PTE: an access with A clear, or a store with D clear, faults,
+  * and wasm_pmap_fast_fault() sets the bit.  That is how references and
+  * modifications are tracked (pp_attr).  pv lists record every user
+@@ -47,7 +47,7 @@
+ #include <machine/machine_routines.h>
+ #include <wasm/cpu_data_internal.h>
+ #include <wasm/misc_protos.h>
+-#include <wasm/kw_emu.h>
++#include <wasm/guest_cpu.h>
+ #include <machine/cpu_capabilities.h>
+ 
+ #define PT_LEVELS       4
+@@ -89,7 +89,6 @@ struct pmap_nest {
+ SECURITY_READ_ONLY_LATE(struct pmap) kernel_pmap_store;
+ SECURITY_READ_ONLY_LATE(const pmap_t) kernel_pmap = &kernel_pmap_store;
+ 
+-struct kw_cpu *wasm_kw_cpu;
+ static pmap_t wasm_active_pmap;
+ 
+ /* Physical memory: [0, mem_size); the VM gets [avail_start, avail_end). */
+@@ -177,11 +176,8 @@ pt_table(pmap_paddr_t pa)
+ static void
+ pmap_tlb_flush(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end)
+ {
+-	if (wasm_kw_cpu == NULL) {
+-		return;
+-	}
+ 	if (pmap == wasm_active_pmap || pmap->type == PMAP_TYPE_NESTED) {
+-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		guest_cpu_flush(start, end);
+ 	}
+ }
+ 
+@@ -731,9 +727,7 @@ pmap_destroy(pmap_t pmap)
+ 	}
+ 	if (wasm_active_pmap == pmap) {
+ 		wasm_active_pmap = NULL;
+-		if (wasm_kw_cpu) {
+-			kw_set_pgd(wasm_kw_cpu, 0);
+-		}
++		guest_cpu_set_root(0);
+ 	}
+ 	pt_free_tree(pmap->root, 0);
+ 	while (pmap->nest) {
+@@ -762,7 +756,7 @@ pmap_set_nested(pmap_t pmap)
+ 	pmap->type = PMAP_TYPE_NESTED;
+ }
+ 
+-/* The pmap kwemu walks: the current thread's task's. */
++/* The pmap guest code runs in: the current thread's task's. */
+ void
+ pmap_switch(pmap_t pmap, thread_t thread)
+ {
+@@ -772,9 +766,7 @@ pmap_switch(pmap_t pmap, thread_t thread)
+ 	}
+ 	if (pmap != wasm_active_pmap) {
+ 		wasm_active_pmap = pmap;
+-		if (wasm_kw_cpu) {
+-			kw_set_pgd(wasm_kw_cpu, pmap ? pmap->root : 0);
+-		}
++		guest_cpu_set_root(pmap ? pmap->root : 0);
+ 	}
+ }
+ 
+@@ -1227,7 +1219,7 @@ pmap_query_page_info(pmap_t pmap, vm_map_offset_t va, int *disp)
+ #pragma mark faults
+ 
+ /*
+- * A user fault kwemu reported: an access to a valid page with A clear, or
++ * A user fault the guest's processor reported: an access to a valid page with A clear, or
+  * a store with D clear and W set.  Set the bit and go on; anything else is
+  * a real fault for vm_fault().  Also links nested tables.
+  */
+@@ -1267,7 +1259,7 @@ wasm_pmap_fast_fault(pmap_t pmap, vm_map_offset_t va, vm_prot_t access)
+ }
+ 
+ /*
+- * The kernel touching user memory (copyin/copyout), as kwemu would: the
++ * The kernel touching user memory (copyin/copyout), as the guest's processor would: the
+  * physical address of va if the mapping allows the access, setting A
+  * (and D for a store) like the fast-fault path.  False: vm_fault() first.
+  */
+diff --git a/osfmk/wasm/pmap.h b/osfmk/wasm/pmap.h
+index 1a40c79..3e965a7 100644
+--- a/osfmk/wasm/pmap.h
++++ b/osfmk/wasm/pmap.h
+@@ -7,8 +7,9 @@
+  * The kernel runs without an MMU: a kernel virtual address is a linear
+  * memory address and equals its physical address (phystokv/kvtophys are
+  * the identity).  User address spaces are real: each user pmap owns RISC-V
+- * Sv48 page tables (the format kwemu walks, see kw_emu.h), which the
+- * kernel edits and kwemu reads.
++ * Sv48 page tables (the RISC-V privileged specification's format), which the
++ * kernel edits and the guest's processor (wasm/guest_cpu.h) reads.  An entry
++ * with A clear, or a store through one with D clear, faults.
+  */
+ #ifndef _WASM_PMAP_H_
+ #define _WASM_PMAP_H_
+@@ -36,7 +37,7 @@ typedef uint64_t pmap_paddr_t;
+ #include <kern/locks.h>
+ #include <kern/ledger.h>
+ 
+-/* Sv48 PTE bits (kw_emu.h) */
++/* Sv48 PTE bits */
+ #define WPTE_V          (1ULL << 0)
+ #define WPTE_R          (1ULL << 1)
+ #define WPTE_W          (1ULL << 2)
+@@ -156,9 +157,6 @@ extern uint64_t pmap_ro_zone_atomic_op(zone_id_t zid, vm_offset_t va, vm_offset_
+     zro_atomic_op_t op, uint64_t value);
+ extern void pmap_ro_zone_bzero(zone_id_t zid, vm_offset_t va, vm_offset_t offset, vm_size_t size);
+ 
+-/* kwemu glue (wasm/pmap.c) */
+-extern struct kw_cpu *wasm_kw_cpu;
+-
+ #endif /* MACH_KERNEL_PRIVATE */
+ #endif /* ASSEMBLER */
+ #endif /* _WASM_PMAP_H_ */
+diff --git a/osfmk/wasm/status.c b/osfmk/wasm/status.c
+index 69df670..96182c2 100644
+--- a/osfmk/wasm/status.c
++++ b/osfmk/wasm/status.c
+@@ -2095,7 +2095,7 @@ machine_thread_state_initialize(thread_t thread)
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+-	thread->machine.uregs.tpidr_el0 = 0;    /* TPIDR_EL0 lives in kwemu's registers */
++	thread->machine.uregs.tpidr_el0 = 0;    /* TPIDR_EL0 lives in struct guest_regs */
+ 
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial user-space thread state */
+diff --git a/osfmk/wasm/stubs.c b/osfmk/wasm/stubs.c
+index 8799363..7fbb1ba 100644
+--- a/osfmk/wasm/stubs.c
++++ b/osfmk/wasm/stubs.c
+@@ -99,7 +99,7 @@ int user_timebase_type(void) { return 0; /* USER_TIMEBASE_NONE: mach_absolute_ti
+ int user_cont_hwclock_allowed(void) { return 0; }
+ int ml_thread_is64bit(ptr_t thread) { (void)thread; return 1; }
+ 
+-/* 32-bit user state: kwemu runs A64 only */
++/* 32-bit user state: the guest's processor runs A64 only */
+ void saved_state_to_thread_state32(ptr_t ss, ptr_t ts) { (void)ss; (void)ts; }
+ void thread_state32_to_saved_state(ptr_t ts, ptr_t ss) { (void)ts; (void)ss; }
+ 
+diff --git a/osfmk/wasm/thread.h b/osfmk/wasm/thread.h
+index 8e38d13..0281035 100644
+--- a/osfmk/wasm/thread.h
++++ b/osfmk/wasm/thread.h
+@@ -7,7 +7,7 @@
+  * A kernel thread runs on its own wasm stack (switched through the host's
+  * JSPI import wasm_switch_to) plus a shadow stack in linear memory, which
+  * is the thread's XNU kernel stack.  A user thread's registers are the
+- * kwemu register file (struct kw_regs: the AArch64 EL0 state).
++ * AArch64 EL0 state (struct guest_regs).
+  */
+ #ifndef _WASM_THREAD_H_
+ #define _WASM_THREAD_H_
+@@ -18,7 +18,7 @@
+ #include <mach/thread_status.h>
+ 
+ #ifdef MACH_KERNEL_PRIVATE
+-#include <wasm/kw_emu.h>
++#include <wasm/guest_cpu.h>
+ #include <os/base.h>
+ #endif
+ 
+@@ -47,18 +47,18 @@ typedef struct wasm_kernel_context {
+ struct machine_thread {
+ 	/*
+ 	 * User state as arm64 keeps it (the MI and BSD code read upcb/uNeon),
+-	 * and as kwemu runs it (uregs); wasm_user_loop() converts at entry and
++	 * and as the guest's processor takes it (uregs); wasm_user_loop() converts at entry and
+ 	 * exit of guest code.
+ 	 */
+ 	arm_context_t             *contextData;
+ 	arm_saved_state_t         *upcb;
+ 	arm_neon_saved_state_t    *uNeon;
+-	struct kw_regs            uregs;                  /* user registers (AArch64 EL0) */
++	struct guest_regs         uregs;                  /* user registers (AArch64 EL0) */
+ 	uint32_t                  arm_machine_flags;
+ 	struct arm_debug_aggregate_state *DebugData;
+ 	uint32_t                  wasm_flags;
+ 	uint32_t                  preemption_count;       /* preemption count */
+-	vm_address_t              cthread_self;           /* TSD base (TPIDRRO_EL0 on hardware) */
++#define cthread_self              uregs.tpidrro_el0       /* TSD base */
+ 	struct cpu_data *         CpuDatap;               /* current per cpu data */
+ 	void *                    kstackptr;              /* top of the shadow stack */
+ 	uint64_t                  kredzonestack;          /* always 0 */
+diff --git a/osfmk/wasm/trap.c b/osfmk/wasm/trap.c
+index 2402bcb..b0da779 100644
+--- a/osfmk/wasm/trap.c
++++ b/osfmk/wasm/trap.c
+@@ -3,17 +3,17 @@
+  * SPDX-License-Identifier: APSL-2.0
+  *
+  * User mode.  A thread in user space is a thread running wasm_user_loop()
+- * on its own Wasm stack: load the saved AArch64 state into kwemu, run
+- * guest code until an event, store the state back, and handle the event
++ * on its own Wasm stack: load the saved AArch64 state, run
++ * guest code (wasm/guest_cpu.h) until an event, store the state back, and handle the event
+  * as osfmk/arm64/sleh.c handles the matching exception (SVC: Unix and Mach
+  * system calls; aborts: vm_fault; undefined instructions, breakpoints and
+- * misalignment: Mach exceptions).  Interrupts are polled: kwemu stops on a
+- * host interrupt (irq_pending) or when its instruction budget, the timer
++ * misalignment: Mach exceptions).  Interrupts are polled: guest code stops
++ * on a host interrupt (wasm_host_irqs) or when its instruction budget, the timer
+  * tick, runs out.
+  *
+  * The saved state is arm64's (thread->machine.upcb, uNeon), which the MI
+  * and BSD code read and write (thread_get_state, sendsig, unix_syscall);
+- * kwemu's struct kw_regs is only a staging copy while guest code runs.
++ * struct guest_regs is only a staging copy while guest code runs.
+  *
+  * thread_exception_return() never returns.  Handlers called from the loop
+  * return to it normally (unix_syscall, mach_syscall, vm_fault); a call
+@@ -42,7 +42,7 @@
+ #include <wasm/cpu_data.h>
+ #include <wasm/cpu_data_internal.h>
+ #include <wasm/misc_protos.h>
+-#include <wasm/kw_emu.h>
++#include <wasm/guest_cpu.h>
+ #include <wasm/wasi.h>
+ #include <sys/kdebug.h>
+ 
+@@ -60,34 +60,18 @@ extern uint64_t mach_continuous_time(void);
+ /* Guest instructions between two timer polls (about a millisecond or two). */
+ #define WASM_USER_BUDGET        200000
+ 
+-static uint64_t wasm_user_isa;
+-
+-
+-
+-/* Reserve the emulator's large contiguous arena before the VM starts. */
++/* Before the first guest code, which only a thread runs. */
+ __startup_func static void
+-wasm_kw_cpu_init(void)
++wasm_guest_cpu_start(void)
+ {
+-	struct kw_cpu *cpu = pmap_steal_memory(KW_CPU_SIZE, PAGE_SIZE);
+-	kw_cpu_init(cpu);
+-	cpu->phys_base = 0;
+-	cpu->irq_pending = &wasm_host_irqs;
+-	wasm_user_isa = kw_set_isa(cpu, kw_isa_supported());
+-	wasm_kw_cpu = cpu;
+-	kprintf("wasm: kwemu ABI %u, ISA features 0x%llx\n", kw_abi_version(), wasm_user_isa);
+-}
+-STARTUP(PMAP_STEAL, STARTUP_RANK_MIDDLE, wasm_kw_cpu_init);
+-
+-uint64_t
+-wasm_user_isa_features(void)
+-{
+-	return wasm_user_isa;
++	guest_cpu_set_interrupt_word(&wasm_host_irqs);
+ }
++STARTUP(PMAP_STEAL, STARTUP_RANK_MIDDLE, wasm_guest_cpu_start);
+ 
+ #pragma mark state
+ 
+ static void
+-state_to_kw(thread_t thread, struct kw_regs *r)
++state_to_guest(thread_t thread, struct guest_regs *r)
+ {
+ 	arm_saved_state64_t *ss = saved_state64(thread->machine.upcb);
+ 	arm_neon_saved_state64_t *ns = &thread->machine.uNeon->ns_64;
+@@ -106,7 +90,7 @@ state_to_kw(thread_t thread, struct kw_regs *r)
+ }
+ 
+ static void
+-kw_to_state(thread_t thread, const struct kw_regs *r)
++guest_to_state(thread_t thread, const struct guest_regs *r)
+ {
+ 	arm_saved_state64_t *ss = saved_state64(thread->machine.upcb);
+ 	arm_neon_saved_state64_t *ns = &thread->machine.uNeon->ns_64;
+@@ -180,20 +164,20 @@ user_exception(arm_saved_state_t *state, exception_type_t exc,
+ }
+ 
+ static void
+-user_fault(thread_t thread, arm_saved_state_t *state, const struct kw_event *ev)
++user_fault(thread_t thread, arm_saved_state_t *state, const struct guest_event *ev)
+ {
+ 	vm_map_t map = thread->map;
+-	vm_map_offset_t va = ev->addr;
++	vm_map_offset_t va = ev->address;
+ 	vm_prot_t prot;
+ 	uint32_t esr;
+ 	kern_return_t kr;
+ 
+ 	switch (ev->access) {
+-	case KW_ACCESS_WRITE:
++	case GUEST_ACCESS_WRITE:
+ 		prot = VM_PROT_READ | VM_PROT_WRITE;
+ 		esr = (ESR_EC_DABORT_EL0 << ESR_EC_SHIFT) | ISS_DA_WNR;
+ 		break;
+-	case KW_ACCESS_EXEC:
++	case GUEST_ACCESS_EXECUTE:
+ 		prot = VM_PROT_EXECUTE;
+ 		esr = ESR_EC_IABORT_EL0 << ESR_EC_SHIFT;
+ 		break;
+@@ -204,7 +188,7 @@ user_fault(thread_t thread, arm_saved_state_t *state, const struct kw_event *ev)
+ 	}
+ 
+ 	/* referenced/modified tracking, and the shared region's tables */
+-	if (wasm_pmap_fast_fault(map->pmap, va, ev->access == KW_ACCESS_WRITE ? VM_PROT_WRITE : prot)) {
++	if (wasm_pmap_fast_fault(map->pmap, va, ev->access == GUEST_ACCESS_WRITE ? VM_PROT_WRITE : prot)) {
+ 		return;
+ 	}
+ 	if (wasm_pmap_nest_fault(map->pmap, va)) {
+@@ -221,8 +205,7 @@ user_fault(thread_t thread, arm_saved_state_t *state, const struct kw_event *ev)
+ }
+ 
+ /*
+- * EL0 system registers kwemu does not have.  TPIDRRO_EL0 holds the TSD
+- * base, the generic timer counts nanoseconds (timebase 1 GHz).
++ * EL0 system registers the guest's processor does not have: the generic timer counts nanoseconds (timebase 1 GHz).
+  */
+ static bool
+ user_emulate(thread_t thread, arm_saved_state_t *state, uint32_t insn)
+@@ -231,9 +214,6 @@ user_emulate(thread_t thread, arm_saved_state_t *state, uint32_t insn)
+ 	uint64_t v;
+ 
+ 	switch (insn & ~0x1fu) {
+-	case 0xd53bd060:        /* mrs xt, tpidrro_el0 */
+-		v = thread->machine.cthread_self;
+-		break;
+ 	case 0xd53be000:        /* mrs xt, cntfrq_el0 */
+ 		v = NSEC_PER_SEC;
+ 		break;
+@@ -257,40 +237,40 @@ static TUNABLE(bool, wasm_trace_user, "wasm_trace_user", false);
+ extern int proc_selfpid(void);
+ 
+ static void
+-user_event(thread_t thread, arm_saved_state_t *state, const struct kw_event *ev, uint32_t kind)
++user_event(thread_t thread, arm_saved_state_t *state, const struct guest_event *ev, uint32_t kind)
+ {
+-	uint32_t insn = (uint32_t)ev->insn;
++	uint32_t insn = ev->instruction;
+ 
+ 	if (wasm_trace_user) {
+ 		printf("[u %d] ev %u pc 0x%llx x16 %lld addr 0x%llx\n", proc_selfpid(), kind,
+ 		    (unsigned long long)saved_state64(state)->pc, (long long)saved_state64(state)->x[16],
+-		    (unsigned long long)ev->addr);
++		    (unsigned long long)ev->address);
+ 	}
+ 	switch (kind) {
+-	case KW_EV_BUDGET:
+-	case KW_EV_INTERRUPT:
++	case GUEST_EVENT_TIMER:
++	case GUEST_EVENT_INTERRUPT:
+ 		/* taken when interrupts are enabled again */
+ 		return;
+-	case KW_EV_SYSCALL:
++	case GUEST_EVENT_SVC:
+ 		user_svc(thread, state);
+ 		return;
+-	case KW_EV_FAULT:
++	case GUEST_EVENT_FAULT:
+ 		user_fault(thread, state, ev);
+ 		return;
+-	case KW_EV_ILLEGAL:
++	case GUEST_EVENT_UNDEFINED:
+ 		if (user_emulate(thread, state, insn)) {
+ 			return;
+ 		}
+ 		user_exception(state, EXC_BAD_INSTRUCTION, EXC_ARM_UNDEFINED, insn,
+-		    ev->addr, (ESR_EC_UNCATEGORIZED << ESR_EC_SHIFT) | ESR_IL);
+-	case KW_EV_BREAKPOINT:
++		    ev->address, (ESR_EC_UNCATEGORIZED << ESR_EC_SHIFT) | ESR_IL);
++	case GUEST_EVENT_BREAKPOINT:
+ 		user_exception(state, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, insn,
+-		    ev->addr, (ESR_EC_BRK_AARCH64 << ESR_EC_SHIFT) | (insn >> 5 & 0xffff));
+-	case KW_EV_MISALIGNED:
+-		user_exception(state, EXC_BAD_ACCESS, EXC_ARM_DA_ALIGN, ev->addr,
+-		    ev->addr, ESR_EC_PC_ALIGN << ESR_EC_SHIFT);
++		    ev->address, (ESR_EC_BRK_AARCH64 << ESR_EC_SHIFT) | (insn >> 5 & 0xffff));
++	case GUEST_EVENT_MISALIGNED:
++		user_exception(state, EXC_BAD_ACCESS, EXC_ARM_DA_ALIGN, ev->address,
++		    ev->address, ESR_EC_PC_ALIGN << ESR_EC_SHIFT);
+ 	default:
+-		panic("wasm: unknown kwemu event %u", kind);
++		panic("wasm: unknown guest event %u", kind);
+ 	}
+ }
+ 
+@@ -305,9 +285,9 @@ wasm_user_loop(void)
+ 	thread->machine.wasm_flags &= ~WASM_THREAD_STACK_BASE;
+ 
+ 	for (;;) {
+-		struct kw_regs *regs = &thread->machine.uregs;
++		struct guest_regs *regs = &thread->machine.uregs;
+ 		arm_saved_state_t *state = thread->machine.upcb;
+-		struct kw_cpu *cpu = wasm_kw_cpu;
++		struct guest_event event;
+ 		uint32_t kind;
+ 
+ 		/* the return-to-user path of arm64's exception return */
+@@ -318,12 +298,9 @@ wasm_user_loop(void)
+ 		}
+ 
+ 		pmap_switch(thread->map->pmap, thread);
+-		state_to_kw(thread, regs);
+-		kw_clear_reservation(cpu);
+-		cpu->budget = WASM_USER_BUDGET;
+-		kind = kw_run(cpu, regs);
+-		struct kw_event event = cpu->ev;
+-		kw_to_state(thread, regs);
++		state_to_guest(thread, regs);
++		kind = guest_cpu_run(regs, WASM_USER_BUDGET, &event);
++		guest_to_state(thread, regs);
+ 
+ 		ml_set_interrupts_enabled(TRUE);
+ 		user_event(thread, state, &event, kind);
+diff --git a/osfmk/wasm/wasi.h b/osfmk/wasm/wasi.h
+index 8be8405..7fc74b3 100644
+--- a/osfmk/wasm/wasi.h
++++ b/osfmk/wasm/wasi.h
+@@ -109,7 +109,7 @@ void wasi_proc_exit(uint32_t rval) __wasi_import(proc_exit) __attribute__((noret
+ 
+ /*
+  * Host interrupt bits in wasm_host_irqs (unkernel's kernel.ts): the host
+- * sets them and wakes an idle kernel; kwemu stops guest code when the word
++ * sets them and wakes an idle kernel; guest code stops when the word
+  * becomes non-zero.
+  */
+ #define WASM_IRQ_TIMER          0       /* not used by the host */
+-- 
+2.53.0
+

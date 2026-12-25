@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:42:11 +0900
+Subject: [PATCH] wasm: take the calendar from the host's wall clock
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/IOPlatformExpert.cpp | 12 ++++++++++++
+ osfmk/wasm/misc_protos.h          |  1 -
+ osfmk/wasm/rtclock.c              |  8 --------
+ 3 files changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..07175e1 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1387,6 +1387,10 @@ PESyncNVRAM(void)
+ 	return TRUE;
+ }
+ 
++#if defined(__wasm__)
++extern "C" uint64_t wasm_clock_realtime(void);
++#endif
++
+ long
+ PEGetGMTTimeOfDay(void)
+ {
+@@ -1406,6 +1410,13 @@ PESetGMTTimeOfDay(long secs)
+ void
+ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ {
++#if defined(__wasm__)
++	/* There is no RTC driver: the host's wall clock. */
++	uint64_t now = wasm_clock_realtime();
++
++	*secs = now / NSEC_PER_SEC;
++	*usecs = (clock_usec_t)((now % NSEC_PER_SEC) / NSEC_PER_USEC);
++#else
+ 	clock_nsec_t    nsecs = 0;
+ 
+ 	*secs = 0;
+@@ -1415,6 +1426,7 @@ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+ 	*usecs = nsecs / NSEC_PER_USEC;
++#endif /* defined(__wasm__) */
+ }
+ 
+ void
+diff --git a/osfmk/wasm/misc_protos.h b/osfmk/wasm/misc_protos.h
+index 032f30d..02f050f 100644
+--- a/osfmk/wasm/misc_protos.h
++++ b/osfmk/wasm/misc_protos.h
+@@ -19,7 +19,6 @@ extern void     ClearIdlePop(boolean_t wfi);
+ extern void     rtclock_intr(unsigned int is_user_context);
+ extern int64_t  wasm_timer_wait_ns(void);
+ extern bool     wasm_timer_due(void);
+-extern uint64_t wasm_realtime_at_boot(void);
+ 
+ /* wasm_interrupts.c */
+ extern bool     wasm_interrupts_pending(void);
+diff --git a/osfmk/wasm/rtclock.c b/osfmk/wasm/rtclock.c
+index b1f44f9..8abff0d 100644
+--- a/osfmk/wasm/rtclock.c
++++ b/osfmk/wasm/rtclock.c
+@@ -63,14 +63,6 @@ mach_approximate_time(void)
+ 	return mach_absolute_time();
+ }
+ 
+-/* The host's wall clock at boot, for clock_initialize_calendar(). */
+-uint64_t
+-wasm_realtime_at_boot(void)
+-{
+-	uint64_t now = wasm_clock_realtime(), up = mach_absolute_time();
+-	return now > up ? now - up : now;
+-}
+-
+ void
+ clock_get_system_microtime(clock_sec_t *secs, clock_usec_t *microsecs)
+ {
+-- 
+2.53.0
+

@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:48:46 +0900
+Subject: [PATCH] wasm: keep the pages behind kernel addresses for the kernel
+
+A kernel address is a physical address. Reserve the pages of the kernel's
+address space for it instead of moving other owners away on demand, wire all
+kernel memory, and copy data that enters or leaves the kernel's maps.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/kern/kern_exec.c        |  11 +---
+ osfmk/kern/zalloc.c         |   5 +-
+ osfmk/vm/vm_compressor.c    |   4 +-
+ osfmk/vm/vm_kern.c          |  77 ++++++++++++++---------
+ osfmk/vm/vm_map.c           |  37 +++++++++++
+ osfmk/vm/vm_page_internal.h |  15 ++++-
+ osfmk/vm/vm_resident.c      | 118 ++++++------------------------------
+ osfmk/wasm/pmap.c           |  11 ++--
+ 8 files changed, 132 insertions(+), 146 deletions(-)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bd38430..ce4c8e3 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8244,20 +8244,10 @@ execargs_lock_sleep(void)
+ static kern_return_t
+ execargs_purgeable_allocate(char **execarg_address)
+ {
+-#if defined(__wasm__)
+-	/*
+-	 * Kernel accesses do not go through page tables, so they cannot fault
+-	 * a page in: the buffer has to stay resident.
+-	 */
+-	vm_offset_t addr = 0;
+-	kern_return_t kr = kmem_alloc(bsd_pageable_map, &addr,
+-	    BSD_PAGEABLE_SIZE_PER_EXEC, KMA_DATA, VM_KERN_MEMORY_BSD);
+-#else
+ 	mach_vm_offset_t addr = 0;
+ 	kern_return_t kr = mach_vm_allocate_kernel(bsd_pageable_map, &addr,
+ 	    BSD_PAGEABLE_SIZE_PER_EXEC,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vmf_purgeable = true));
+-#endif /* defined(__wasm__) */
+ 	*execarg_address = (char *)addr;
+ 	assert(kr == KERN_SUCCESS);
+ 	return kr;
+@@ -8267,6 +8257,7 @@ static kern_return_t
+ execargs_purgeable_reference(void *execarg_address)
+ {
+ #if defined(__wasm__)
++	/* wired, like all kernel memory */
+ 	(void)execarg_address;
+ 	return KERN_SUCCESS;
+ #else
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 273ed53..f3a9103 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -177,13 +177,12 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ 
+ #if defined(__wasm__)
+ /*
+- * Kernel VA is physical memory: the zone map is a quarter of it (what
++ * Kernel VA is physical memory: the zone map is a quarter of the kernel's (what
+  * vm_kern.c's wasm_kmem_claim_size() leaves the "zones" claim).
+  */
+-extern uint64_t sane_size;
+ #define ZONE_MAP_VA_SIZE_CLAIM  (24ULL << 30)  /* clamped by wasm_kmem_claim_size() */
+ #undef  ZONE_MAP_VA_SIZE
+-#define ZONE_MAP_VA_SIZE        ((vm_size_t)((sane_size / 4) & ~((1ULL << 20) - 1)))
++#define ZONE_MAP_VA_SIZE        ((vm_size_t)((virtual_space_end / 4) & ~((1ULL << 20) - 1)))
+ #else
+ #define ZONE_MAP_VA_SIZE_CLAIM  ZONE_MAP_VA_SIZE
+ #endif
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index ab414f7..5c432ab 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -891,9 +891,9 @@ vm_compressor_set_size(void)
+ #if defined(__wasm__)
+ 	/*
+ 	 * Kernel VA is physical memory: the pool's address range comes out of
+-	 * it (vm_kern.c's wasm_kmem_claim_size() gives "compressor" a quarter).
++	 * it (vm_kern.c's wasm_kmem_claim_size() gives "compressor" an eighth).
+ 	 */
+-	compressor_pool_size = MIN(compressor_pool_size, (max_mem / 8) & ~((uint64_t)(1 << 20) - 1));
++	compressor_pool_size = MIN(compressor_pool_size, (virtual_space_end / 16) & ~((uint64_t)(1 << 20) - 1));
+ #endif
+ 
+ 	c_seg_max_pages = (c_seg_bufsize / PAGE_SIZE);
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index ed1935c..279e93d 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -860,6 +860,16 @@ kmem_alloc_guard_internal(
+ 	/* DATA and DATA_SHARED are mutually exclusive */
+ 	assert((flags & (KMA_DATA | KMA_DATA_SHARED)) != (KMA_DATA | KMA_DATA_SHARED));
+ 
++#if defined(__wasm__)
++	/*
++	 * Kernel accesses do not go through page tables and cannot fault a page
++	 * in.  (KMA_KOBJECT: address space that the caller maps pages into.)
++	 */
++	if ((flags & (KMA_PAGEABLE | KMA_KOBJECT)) == KMA_PAGEABLE) {
++		flags &= ~KMA_PAGEABLE;
++		flags |= KMA_ZERO;
++	}
++#endif /* defined(__wasm__) */
+ #if defined(__arm64__)
+ 	/*
+ 	 * Pageable allocations should be marked as shared.
+@@ -1462,6 +1472,17 @@ mach_vm_allocate_kernel(
+ 		return result;
+ 	}
+ 
++#if defined(__wasm__)
++	if (map->pmap == kernel_pmap && !vmk_flags.vmf_fixed) {
++		vm_offset_t addr = 0;
++
++		result = kmem_alloc(map, &addr, map_size,
++		    KMA_PAGEABLE | KMA_DATA_SHARED, vmk_flags.vm_tag);
++		*addr_u = vm_sanitize_wrap_addr(addr);
++		return result;
++	}
++#endif /* defined(__wasm__) */
++
+ 	vm_map_kernel_flags_update_range_id(&vmk_flags, map, map_size);
+ 
+ 	result = vm_map_enter(
+@@ -1540,6 +1561,13 @@ mach_vm_deallocate_kernel(
+ 		return vm_sanitize_get_kr(kr);
+ 	}
+ 
++#if defined(__wasm__)
++	if (map->pmap == kernel_pmap) {
++		/* mach_vm_allocate_kernel() wired it */
++		return vm_map_remove_guard(map, start, end,
++		           VM_MAP_REMOVE_KUNWIRE, KMEM_GUARD_NONE);
++	}
++#endif /* defined(__wasm__) */
+ 	return vm_map_remove_guard(map, start, end,
+ 	           VM_MAP_REMOVE_NO_FLAGS, KMEM_GUARD_NONE);
+ }
+@@ -1651,27 +1679,11 @@ kernel_memory_populate_object_and_unlock(
+ 		page_list = mem->vmp_snext;
+ 		mem->vmp_snext = NULL;
+ #if __wasm__
+-		/* A page already reserved in this batch cannot be reclaimed. */
+-		ppnum_t target = (ppnum_t)atop(addr + pg_offset);
+-		if (VM_PAGE_GET_PHYS_PAGE(mem) != target) {
+-			vm_page_t *next = &page_list;
+-			while (*next && VM_PAGE_GET_PHYS_PAGE(*next) != target) {
+-				next = &(*next)->vmp_snext;
+-			}
+-			if (*next) {
+-				vm_page_t reserved = *next;
+-				mem->vmp_snext = reserved->vmp_snext;
+-				*next = mem;
+-				mem = reserved;
+-			} else {
+-				mem = vm_page_claim_identity(target, mem);
+-				/* vm_page_alloc_list() zeroed the page we just replaced. */
+-				if (flags & (KMA_ZERO | KMA_NOENCRYPT)) {
+-					pmap_zero_page(target);
+-				}
+-			}
++		vm_page_release(mem, VMP_RELEASE_NONE);
++		mem = vm_page_claim_identity((ppnum_t)atop(addr + pg_offset));
++		if (flags & (KMA_ZERO | KMA_NOENCRYPT)) {
++			pmap_zero_page(VM_PAGE_GET_PHYS_PAGE(mem));
+ 		}
+-		mem->vmp_snext = NULL;
+ #endif
+ 
+ 		assert(mem->vmp_wire_count == 0);
+@@ -2297,7 +2309,7 @@ kmem_realloc_guard(
+ 			 */
+ 			{
+ 				vm_page_t nmem = vm_page_claim_identity(
+-					(ppnum_t)atop(newaddr + offset), VM_PAGE_NULL);
++					(ppnum_t)atop(newaddr + offset));
+ 
+ 				memcpy((void *)(newaddr + offset),
+ 				    (const void *)(oldaddr + offset), PAGE_SIZE);
+@@ -2910,19 +2922,19 @@ kmem_allocation_to_claim_size(vm_map_size_t allocation_size)
+ #if defined(__wasm__)
+ /*
+  * wasm: kernel virtual addresses are physical addresses, so the kernel
+- * map is only as large as memory, and the claims sized for a 64-bit
+- * address space must shrink with it: a quarter of memory for the zone
+- * map, a thirty-second for every other range (they fill on use).
++ * map is smaller than memory, and the claims sized for a 64-bit
++ * address space must shrink with it: a quarter of it for the zone
++ * map, an eighth for the compressor's, a thirty-second for every other
++ * range (they fill on use).
+  */
+-extern uint64_t sane_size;
+-
+ static vm_map_size_t
+ wasm_kmem_claim_size(const char *name, vm_map_size_t size)
+ {
+ 	vm_map_size_t cap;
+ 
+-	cap = (strcmp(name, "zones") == 0 || strcmp(name, "compressor") == 0) ?
+-	    sane_size / 4 : sane_size / 32;
++	cap = strcmp(name, "zones") == 0 ? virtual_space_end / 4 :
++	    strcmp(name, "compressor") == 0 ? virtual_space_end / 8 :
++	    virtual_space_end / 32;
+ 	cap &= ~((vm_map_size_t)(1 << 20) - 1);
+ 	return MIN(size, cap);
+ }
+@@ -3158,6 +3170,10 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	 * divide the available VA by 7.
+ 	 */
+ 	ptr_range_size = free_size / (kmem_ptr_ranges * 2 + 1);
++#if defined(__wasm__)
++	/* Address space is memory here, and kwramfs keeps files in the data range. */
++	ptr_range_size = free_size / 16;
++#endif /* defined(__wasm__) */
+ 	ptr_range_size = round_page(ptr_range_size);
+ 
+ 	/* Less any necessary allocation padding... */
+@@ -3212,8 +3228,13 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	 * these sizes to page size, and we need to make sure we never
+ 	 * exceed the remaining allocable space we divided.
+ 	 */
++#if defined(__wasm__)
++	shared_data_range_size = trunc_page(data_range_size / 8);
++	data_range_size = trunc_page(data_range_size - shared_data_range_size);
++#else
+ 	shared_data_range_size = data_range_size =
+ 	    trunc_page(data_range_size / 2);
++#endif /* defined(__wasm__) */
+ 
+ 	/* Less any necessary allocation padding... */
+ 	data_range_size = kmem_allocation_to_claim_size(data_range_size);
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 1093dab..0a1be10 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2553,11 +2553,19 @@ vm_map_get_range(
+ 	struct mach_vm_range range = {};
+ 
+ 	if (map == kernel_map) {
++#if defined(__wasm__)
++		/*
++		 * Kernel accesses do not go through page tables, so guards catch
++		 * nothing, and their address space would be memory.
++		 */
++		*slab = NULL;
++#else
+ 		if (vmk_flags->vmf_guard_object_optout) {
+ 			*slab = NULL;
+ 		} else {
+ 			*slab = kmem_slab(*vmk_flags);
+ 		}
++#endif /* defined(__wasm__) */
+ 		return *kmem_range(vmk_flags->vmkf_range_id);
+ 	}
+ 
+@@ -10851,6 +10859,27 @@ vm_map_copyout_internal(
+ 	}
+ #endif /* HAS_MTE */
+ 
++#if defined(__wasm__)
++	if (dst_map->pmap == kernel_pmap && consume_on_success) {
++		/* the kernel reads the memory at the address itself */
++		vm_map_offset_t skew = copy->offset & PAGE_MASK;
++		vm_offset_t addr = 0;
++
++		kr = kmem_alloc(dst_map, &addr, round_page(skew + copy_size),
++		    KMA_ZERO | KMA_DATA_SHARED, VM_KERN_MEMORY_IPC);
++		if (kr == KERN_SUCCESS) {
++			kr = vm_map_copy_overwrite(dst_map, addr + skew, copy,
++			    copy_size, FALSE);
++			if (kr != KERN_SUCCESS) {
++				kmem_free(dst_map, addr, round_page(skew + copy_size));
++			}
++		}
++		*dst_addr = kr == KERN_SUCCESS ? addr + skew : 0;
++		vmlp_api_end(VM_MAP_COPYOUT_INTERNAL, kr);
++		return kr;
++	}
++#endif /* defined(__wasm__) */
++
+ 	original_copy = copy;
+ 	if (copy->cpy_hdr.page_shift != VM_MAP_PAGE_SHIFT(dst_map)) { // Rosetta case 16k kernel -> 4k user map
+ 		vm_map_copy_t target_copy;
+@@ -11739,6 +11768,10 @@ vm_map_copyin_internal_for_entry(
+ 	 *	Perform the copy
+ 	 */
+ 	if (was_wired ||
++#if defined(__wasm__)
++	    /* the page behind a kernel address cannot follow the data */
++	    src_map->pmap == kernel_pmap ||
++#endif /* defined(__wasm__) */
+ 	    (src_object->copy_strategy == MEMORY_OBJECT_COPY_DELAY_FORK && !(flags & VM_MAP_COPYIN_FORK)) ||
+ 	    (DEBUG4K_NO_COW_COPYIN_ON_MAP(src_map))) {
+ 		vm_object_t new_copy_object = NULL; /* vm_object_copy_* result */
+@@ -12070,7 +12103,11 @@ vm_map_copyin_internal(
+ 	 */
+ 	if (src_destroy) {
+ 		vmr_flags_t remove_flags = VM_MAP_REMOVE_NO_FLAGS;
++#if defined(__wasm__)
++		if (src_map->pmap == kernel_pmap) {
++#else
+ 		if (src_map == kernel_map) {
++#endif /* defined(__wasm__) */
+ 			remove_flags |= VM_MAP_REMOVE_KUNWIRE;
+ 		}
+ 		vm_map_ilk_lock(src_map);
+diff --git a/osfmk/vm/vm_page_internal.h b/osfmk/vm/vm_page_internal.h
+index 266aeba..cc2dd20 100644
+--- a/osfmk/vm/vm_page_internal.h
++++ b/osfmk/vm/vm_page_internal.h
+@@ -1031,7 +1031,20 @@ extern boolean_t        vm_page_is_relocatable(
+ 	vm_relocate_reason_t reloc_reason);
+ 
+ #if __wasm__
+-extern vm_page_t        vm_page_claim_identity(ppnum_t pnum, vm_page_t spare);
++/* end of the kernel's address space */
++extern vm_offset_t      virtual_space_end;
++
++/*
++ * Kernel virtual addresses are physical addresses: the page at each address of
++ * the kernel's address space backs that address and is never on a free queue.
++ */
++static inline bool
++vm_page_is_kernel_backing(ppnum_t pnum)
++{
++	return ptoa(pnum) < virtual_space_end;
++}
++
++extern vm_page_t        vm_page_claim_identity(ppnum_t pnum);
+ #endif
+ extern kern_return_t    vm_page_relocate(
+ 	vm_page_t            m1,
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 85b7300..71b6d6c 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1470,6 +1470,15 @@ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
+ 			VM_COUNTER_DEC(&vm_page_realtime_count);
+ 		}
+ 
++#if __wasm__
++		if (vm_page_is_kernel_backing(pnum)) {
++			mem->vmp_q_state = VM_PAGE_NOT_ON_Q;
++			mem->vmp_on_specialq = VM_PAGE_SPECIAL_Q_EMPTY;
++			mem->vmp_canonical = true;
++			continue;
++		}
++#endif /* __wasm__ */
++
+ #if XNU_VM_HAS_LOPAGE
+ 		if ((class == VM_MEMORY_CLASS_REGULAR ||
+ 		    class == VM_MEMORY_CLASS_LOPAGE) &&
+@@ -2375,6 +2384,10 @@ vm_page_bootstrap(
+ 	 * vm_page_release_startup().
+ 	 */
+ 	vm_page_wire_count -= pmap_tag_storage_in_range_count();
++#endif
++#if __wasm__
++	/* the free part of the kernel's address space counts once it is used */
++	vm_page_wire_count -= atop(virtual_space_end - virtual_space_start);
+ #endif
+ 	vm_page_wire_count_initial = vm_page_wire_count;
+ 
+@@ -7804,109 +7817,18 @@ vm_page_relocate(
+ 
+ #if __wasm__
+ /*
+- * The wasm kernel has no MMU of its own: a kernel virtual address is the
+- * physical address of the page behind it.  Give the caller the canonical
+- * page for physical page @pnum, the one behind kernel address ptoa(pnum):
+- * take it off the free queues, or move its current owner's contents to
+- * another page (vm_page_relocate()).  @spare, a page the caller grabbed
+- * already, goes back to the free queues.  The kernel's own pages never
+- * collide here (each kernel address has one owner), only user and file
+- * pages, which can move unless wired.  Returns a page in the state
++ * The page behind kernel address ptoa(pnum), which nothing owns, in the state
+  * vm_page_grab() leaves one in.
+  */
+-/*
+- * Take m out of a CPU's cache of free pages (vm_page_grab()'s magazine or
+- * its zero-filled page).  The free page lock is held; wasm has one CPU, so
+- * nothing else walks these lists meanwhile.
+- */
+-static bool
+-vm_page_claim_from_cpu_cache(vm_page_t m)
+-{
+-	bool found = false;
+-
+-	disable_preemption();
+-	percpu_foreach(vmp_pcpu, vm_page_pcpu) {
+-		if (vmp_pcpu->free_zero_page == m) {
+-			vmp_pcpu->free_zero_page = VM_PAGE_NULL;
+-			found = true;
+-		} else {
+-			for (vm_page_t *pp = &vmp_pcpu->free_pages; *pp; pp = &NEXT_PAGE(*pp)) {
+-				if (*pp == m) {
+-					*pp = NEXT_PAGE(m);
+-					found = true;
+-					break;
+-				}
+-			}
+-		}
+-		if (found) {
+-			counter_dec_preemption_disabled(&vm_cpu_free_count);
+-			break;
+-		}
+-	}
+-	enable_preemption();
+-	if (found) {
+-		VM_PAGE_ZERO_PAGEQ_ENTRY(m);
+-		vm_page_grab_finalize(VM_PAGE_GRAB_OPTIONS_NONE, m);
+-	}
+-	return found;
+-}
+-
+ vm_page_t
+-vm_page_claim_identity(ppnum_t pnum, vm_page_t spare)
++vm_page_claim_identity(ppnum_t pnum)
+ {
+-	vm_page_t   m = vm_page_find_canonical(pnum);
+-	kern_return_t kr;
+-
+-	if (m == VM_PAGE_NULL) {
+-		panic("vm_page_claim_identity: no page for pnum 0x%x", pnum);
+-	}
+-	if (m == spare) {
+-		return m;
+-	}
+-	for (int tries = 0;; tries++) {
+-		vm_page_lock_queues();
+-		vm_free_page_lock();
+-		if (m->vmp_q_state == VM_PAGE_ON_FREE_Q) {
+-			vm_page_free_queue_steal(VM_PAGE_GRAB_OPTIONS_NONE, m);
+-			vm_free_page_unlock();
+-			vm_page_unlock_queues();
+-			break;
+-		}
+-		if (m->vmp_q_state == VM_PAGE_ON_FREE_LOCAL_Q &&
+-		    vm_page_claim_from_cpu_cache(m)) {
+-			vm_free_page_unlock();
+-			vm_page_unlock_queues();
+-			break;
+-		}
+-		vm_free_page_unlock();
++	vm_page_t m = vm_page_find_canonical(pnum);
+ 
+-		vm_object_t object = VM_PAGE_OBJECT(m);
+-		if (object != VM_OBJECT_NULL && vm_object_lock_try(object)) {
+-			kr = vm_page_relocate(m, NULL, VM_RELOCATE_REASON_CONTIGUOUS, NULL);
+-			vm_object_unlock(object);
+-			if (kr == KERN_SUCCESS) {
+-				VM_PAGE_ZERO_PAGEQ_ENTRY(m);
+-				m->vmp_q_state = VM_PAGE_NOT_ON_Q;
+-				m->vmp_busy = true;
+-				vm_page_unlock_queues();
+-				break;
+-			}
+-		}
+-		vm_page_unlock_queues();
+-		if (tries == 0) {
+-			printf("vm_page_claim_identity: page 0x%x busy (q_state %d, wired %d, busy %d, gobbled %d, object %p)\n",
+-			    pnum, m->vmp_q_state, m->vmp_wire_count, m->vmp_busy, m->vmp_gobbled, object);
+-		}
+-		if (tries > 1000) {
+-			panic("vm_page_claim_identity: page 0x%x stuck (q_state %d, wired %d, busy %d, object %p)",
+-			    pnum, m->vmp_q_state, m->vmp_wire_count, m->vmp_busy, object);
+-		}
+-		/* in flight (busy, being grabbed, laundry): let its owner finish */
+-		mutex_pause(tries);
+-	}
+-	if (spare != VM_PAGE_NULL) {
+-		spare->vmp_gobbled = false;
+-		vm_page_release(spare, VMP_RELEASE_NONE);
++	if (m == VM_PAGE_NULL || !vm_page_is_kernel_backing(pnum) ||
++	    m->vmp_q_state != VM_PAGE_NOT_ON_Q || VM_PAGE_WIRED(m) ||
++	    VM_PAGE_OBJECT(m) != VM_OBJECT_NULL) {
++		panic("vm_page_claim_identity: page 0x%x is not free", pnum);
+ 	}
+ 	return m;
+ }
+diff --git a/osfmk/wasm/pmap.c b/osfmk/wasm/pmap.c
+index 000379f..70ead7f 100644
+--- a/osfmk/wasm/pmap.c
++++ b/osfmk/wasm/pmap.c
+@@ -230,8 +230,12 @@ pmap_bootstrap(vm_offset_t first_free)
+ void
+ pmap_virtual_space(vm_offset_t *startp, vm_offset_t *endp)
+ {
++	/*
++	 * Half of memory is the kernel's address space; the pages behind it back
++	 * nothing else (vm_page_is_kernel_backing()).
++	 */
+ 	*startp = avail_start;
+-	*endp = avail_end;
++	*endp = trunc_page(mem_size / 2);
+ }
+ 
+ boolean_t
+@@ -420,8 +424,7 @@ pmap_ptov(pmap_t pmap, ppnum_t pn)
+ 
+ /*
+  * pmap_enter(kernel_pmap, va, pn) with va != ptoa(pn): claim the page
+- * behind va (vm_page_claim_identity() may relocate a user page, which
+- * takes pmap_lock, so this runs unlocked) and copy pn in.
++ * behind va and copy pn in.
+  */
+ static kern_return_t
+ kalias_enter(vm_offset_t va, ppnum_t pn, unsigned int options)
+@@ -445,7 +448,7 @@ kalias_enter(vm_offset_t va, ppnum_t pn, unsigned int options)
+ 	if (a == NULL) {
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+-	storage = vm_page_claim_identity((ppnum_t)atop(va), VM_PAGE_NULL);
++	storage = vm_page_claim_identity((ppnum_t)atop(va));
+ 	memcpy((void *)trunc_page(va), (const void *)ptoa(pn), PAGE_SIZE);
+ 
+ 	pmap_lock_all();
+-- 
+2.53.0
+
