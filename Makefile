@@ -13,6 +13,9 @@ XNU_UNKERNEL_COMMIT := 6b422a9973c7a2383d4d1c103158a92406d90b65
 CORECRYPTO_REPO   := https://github.com/Vali0004/corecrypto.git
 CORECRYPTO_COMMIT := 4188956490b8a85cf5163ffc22c0e58b12f519b5
 
+# The archive of ncurses that xnu-unkernel's scripts/build-userland.py names.
+NCURSES := ncurses-6.5.tar.gz
+
 # The date the kernel states for its build: the pinned commit's, so that
 # the same sources give the same kernel.
 export SOURCE_DATE_EPOCH := 1796205126
@@ -108,8 +111,14 @@ kernel: mig
 	cd $(SOURCE) && KWEMU= CCC_OVERRIDE_OPTIONS='# +-ffile-prefix-map=$(abspath $(SOURCE))/= +-MD' python3 scripts/kbuild.py
 	$(if $(LLVM),$(LLVM)/)llvm-objcopy --add-section=source=release/SOURCE $(KERNEL)
 
-## initrd: build the root file system. zig is taken from PATH.
+## initrd: build the root file system. zig is taken from PATH. The site the
+## script takes ncurses from does not give the archive to every machine, so
+## the same archive is put where the script looks first, from GNU. The script
+## compares its digest, and asks that site if this has failed.
 initrd: source
+	mkdir -p $(SOURCE)/build/ports/src
+	-test -e $(SOURCE)/build/ports/src/$(NCURSES) || \
+		curl -fsSL --retry 2 -o $(SOURCE)/build/ports/src/$(NCURSES) https://ftp.gnu.org/gnu/ncurses/$(NCURSES)
 	cd $(SOURCE) && python3 scripts/build-userland.py
 
 ## smoke: boot the kernel in Node, with the root file system, up to its
