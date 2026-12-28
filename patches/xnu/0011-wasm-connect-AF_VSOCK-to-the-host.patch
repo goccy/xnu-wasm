@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:34:57 +0900
+Subject: [PATCH] wasm: connect AF_VSOCK to the host
+
+The transport hands packets of virtio-vsock to the host and takes them from
+it, by the imports of dev/wasm/host_vsock.h. The host raises an interrupt
+for a packet from threads of its own, so the kernel now has it take the bits
+of the interrupt word, which it could not exchange atomically itself, and
+keeps those it raises in a word of its own.
+
+Closing a socket says first that the stream ended: with a reset alone the
+other end could not tell it from a failure.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/conf/files.wasm       |   1 +
+ bsd/dev/wasm/host_vsock.h |  67 ++++++++++
+ bsd/dev/wasm/vsock.c      | 257 ++++++++++++++++++++++++++++++++++++++
+ bsd/kern/bsd_init.c       |   5 +
+ bsd/kern/vsock_domain.c   |   6 +
+ osfmk/wasm/guest_cpu.h    |   8 ++
+ osfmk/wasm/machdep.c      |  13 +-
+ osfmk/wasm/wasi.c         |   3 +-
+ osfmk/wasm/wasi.h         |   3 +
+ 9 files changed, 360 insertions(+), 3 deletions(-)
+ create mode 100644 bsd/dev/wasm/host_vsock.h
+ create mode 100644 bsd/dev/wasm/vsock.c
+
+diff --git a/bsd/conf/files.wasm b/bsd/conf/files.wasm
+index 7f8699f..e37a5f1 100644
+--- a/bsd/conf/files.wasm
++++ b/bsd/conf/files.wasm
+@@ -10,4 +10,5 @@ bsd/dev/wasm/systemcalls.c	standard
+ bsd/dev/wasm/sysctl.c		standard
+ bsd/dev/wasm/unix_signal.c	standard
+ bsd/dev/wasm/cpu_in_cksum.c	standard
++bsd/dev/wasm/vsock.c		standard
+ bsd/miscfs/kwramfs/kwramfs.c	standard
+diff --git a/bsd/dev/wasm/host_vsock.h b/bsd/dev/wasm/host_vsock.h
+new file mode 100644
+index 0000000..7d363d5
+--- /dev/null
++++ b/bsd/dev/wasm/host_vsock.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright (c) 2026 goccy
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * AF_VSOCK between programs and the host: packets of virtio-vsock (Virtio
++ * 1.2, 5.10.6), one at a time.  The host imports are of the module
++ * "host_vsock".
++ */
++#ifndef _DEV_WASM_HOST_VSOCK_H_
++#define _DEV_WASM_HOST_VSOCK_H_
++
++#include <stdint.h>
++
++struct host_vsock_header {
++	uint64_t src_cid;
++	uint64_t dst_cid;
++	uint32_t src_port;
++	uint32_t dst_port;
++	uint32_t len;                   /* of the payload after the header */
++	uint16_t type;
++	uint16_t op;
++	uint32_t flags;                 /* of a shutdown */
++	uint32_t buf_alloc;
++	uint32_t fwd_cnt;
++} __attribute__((__packed__));
++
++_Static_assert(sizeof(struct host_vsock_header) == 44, "host_vsock_header");
++
++#define HOST_VSOCK_TYPE_STREAM          1
++
++enum host_vsock_op {
++	HOST_VSOCK_REQUEST = 1,
++	HOST_VSOCK_RESPONSE = 2,
++	HOST_VSOCK_RESET = 3,
++	HOST_VSOCK_SHUTDOWN = 4,
++	HOST_VSOCK_PAYLOAD = 5,
++	HOST_VSOCK_CREDIT_UPDATE = 6,
++	HOST_VSOCK_CREDIT_REQUEST = 7,
++};
++
++#define HOST_VSOCK_SHUTDOWN_RECEIVE     1
++#define HOST_VSOCK_SHUTDOWN_SEND        2
++
++#define __host_vsock_import(name) \
++	__attribute__((import_module("host_vsock"), import_name(#name)))
++
++/*
++ * The driver is ready: the guest's address, and the size of the largest
++ * packet, header included, it takes.  Anything but 0 says that this host has
++ * no AF_VSOCK; the others are not called then.
++ */
++__host_vsock_import(start)
++uint32_t host_vsock_start(uint32_t guest_cid, uint32_t max_packet);
++
++/* Give the host a packet of size bytes, which it takes before it returns. */
++__host_vsock_import(send)
++void host_vsock_send(const void *packet, uint32_t size);
++
++/*
++ * Take the next packet, of at most size bytes; gives its size, or 0 if there
++ * is none.  After it gave 0, the next packet comes with the interrupt
++ * WASM_IRQ_VSOCK (wasm/wasi.h).
++ */
++__host_vsock_import(receive)
++uint32_t host_vsock_receive(void *packet, uint32_t size);
++
++#endif /* _DEV_WASM_HOST_VSOCK_H_ */
+diff --git a/bsd/dev/wasm/vsock.c b/bsd/dev/wasm/vsock.c
+new file mode 100644
+index 0000000..1d5672a
+--- /dev/null
++++ b/bsd/dev/wasm/vsock.c
+@@ -0,0 +1,257 @@
++/*
++ * Copyright (c) 2026 goccy
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * The transport of AF_VSOCK (sys/vsock_transport.h) to the host.  What the
++ * host sends is taken by a thread: the protocol takes locks an interrupt may
++ * not wait for.  Its priority is above the pageout daemon's: what frees memory
++ * may be an answer of the host (miscfs/p9fs).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/mbuf.h>
++#include <sys/vsock.h>
++#include <sys/vsock_domain.h>
++#include <sys/vsock_transport.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <mach/thread_act.h>
++#include <dev/wasm/host_vsock.h>
++
++/* The guest's address: the first that is not reserved. */
++#define WASM_VSOCK_CID          3
++#define WASM_VSOCK_PACKET       (sizeof(struct host_vsock_header) + VSOCK_MAX_PACKET_SIZE)
++
++struct wasm_vsock_packet {
++	struct host_vsock_header header;
++	uint8_t payload[VSOCK_MAX_PACKET_SIZE];
++};
++
++_Static_assert(sizeof(struct wasm_vsock_packet) == WASM_VSOCK_PACKET, "wasm_vsock_packet");
++
++static LCK_GRP_DECLARE(wasm_vsock_lck_grp, "wasm_vsock");
++/* covers the packet being sent */
++static LCK_MTX_DECLARE(wasm_vsock_send_lock, &wasm_vsock_lck_grp);
++static struct wasm_vsock_packet wasm_vsock_out;
++/* the thread's own */
++static struct wasm_vsock_packet wasm_vsock_in;
++static int wasm_vsock_arrived;          /* its address is the thread's event */
++
++static int
++wasm_vsock_get_cid(__unused void *provider, uint32_t *cid)
++{
++	*cid = WASM_VSOCK_CID;
++	return 0;
++}
++
++static int
++wasm_vsock_socket_nop(__unused void *provider)
++{
++	return 0;
++}
++
++static int
++wasm_vsock_put_message(__unused void *provider, struct vsock_address src, struct vsock_address dst,
++    enum vsock_operation op, uint32_t buf_alloc, uint32_t fwd_cnt, mbuf_t m)
++{
++	struct host_vsock_header *h = &wasm_vsock_out.header;
++	uint16_t host_op;
++	uint32_t flags = 0;
++	size_t left = m != NULL ? mbuf_pkthdr_len(m) : 0, sent = 0;
++	int error = 0;
++
++	switch (op) {
++	case VSOCK_REQUEST:
++		host_op = HOST_VSOCK_REQUEST;
++		break;
++	case VSOCK_RESPONSE:
++		host_op = HOST_VSOCK_RESPONSE;
++		break;
++	case VSOCK_PAYLOAD:
++		host_op = HOST_VSOCK_PAYLOAD;
++		break;
++	case VSOCK_SHUTDOWN:
++		host_op = HOST_VSOCK_SHUTDOWN;
++		flags = HOST_VSOCK_SHUTDOWN_RECEIVE | HOST_VSOCK_SHUTDOWN_SEND;
++		break;
++	case VSOCK_SHUTDOWN_RECEIVE:
++		host_op = HOST_VSOCK_SHUTDOWN;
++		flags = HOST_VSOCK_SHUTDOWN_RECEIVE;
++		break;
++	case VSOCK_SHUTDOWN_SEND:
++		host_op = HOST_VSOCK_SHUTDOWN;
++		flags = HOST_VSOCK_SHUTDOWN_SEND;
++		break;
++	case VSOCK_RESET:
++		host_op = HOST_VSOCK_RESET;
++		break;
++	case VSOCK_CREDIT_UPDATE:
++		host_op = HOST_VSOCK_CREDIT_UPDATE;
++		break;
++	case VSOCK_CREDIT_REQUEST:
++		host_op = HOST_VSOCK_CREDIT_REQUEST;
++		break;
++	default:
++		error = ENOTSUP;
++		goto out;
++	}
++
++	/* What the socket sends at once may be more than a packet has. */
++	lck_mtx_lock(&wasm_vsock_send_lock);
++	do {
++		size_t len = MIN(left, VSOCK_MAX_PACKET_SIZE);
++
++		*h = (struct host_vsock_header) {
++			.src_cid = src.cid,
++			.dst_cid = dst.cid,
++			.src_port = src.port,
++			.dst_port = dst.port,
++			.len = (uint32_t)len,
++			.type = HOST_VSOCK_TYPE_STREAM,
++			.op = host_op,
++			.flags = flags,
++			.buf_alloc = buf_alloc,
++			.fwd_cnt = fwd_cnt,
++		};
++		if (len > 0) {
++			error = mbuf_copydata(m, sent, len, wasm_vsock_out.payload);
++			if (error) {
++				break;
++			}
++		}
++		host_vsock_send(&wasm_vsock_out, (uint32_t)(sizeof(*h) + len));
++		sent += len;
++		left -= len;
++	} while (left > 0);
++	lck_mtx_unlock(&wasm_vsock_send_lock);
++out:
++	if (m != NULL) {
++		mbuf_freem_list(m);
++	}
++	return error;
++}
++
++static struct vsock_transport wasm_vsock_transport = {
++	.protocol = VSOCK_PROTO_STANDARD,
++	.provider = &wasm_vsock_transport,
++	.get_cid = wasm_vsock_get_cid,
++	.attach_socket = wasm_vsock_socket_nop,
++	.detach_socket = wasm_vsock_socket_nop,
++	.put_message = wasm_vsock_put_message,
++};
++
++/* Hand the packet in wasm_vsock_in, of size bytes, to the protocol. */
++static void
++wasm_vsock_deliver(uint32_t size)
++{
++	const struct host_vsock_header *h = &wasm_vsock_in.header;
++	struct vsock_address src = { .cid = (uint32_t)h->src_cid, .port = h->src_port };
++	struct vsock_address dst = { .cid = (uint32_t)h->dst_cid, .port = h->dst_port };
++	enum vsock_operation op;
++	mbuf_t m = NULL;
++
++	if (size < sizeof(*h) || size > WASM_VSOCK_PACKET || h->len != size - sizeof(*h) ||
++	    h->type != HOST_VSOCK_TYPE_STREAM) {
++		printf("vsock: a packet of %u bytes that is not one\n", size);
++		return;
++	}
++	switch (h->op) {
++	case HOST_VSOCK_REQUEST:
++		op = VSOCK_REQUEST;
++		break;
++	case HOST_VSOCK_RESPONSE:
++		op = VSOCK_RESPONSE;
++		break;
++	case HOST_VSOCK_RESET:
++		op = VSOCK_RESET;
++		break;
++	case HOST_VSOCK_SHUTDOWN:
++		switch (h->flags & (HOST_VSOCK_SHUTDOWN_RECEIVE | HOST_VSOCK_SHUTDOWN_SEND)) {
++		case HOST_VSOCK_SHUTDOWN_RECEIVE:
++			op = VSOCK_SHUTDOWN_RECEIVE;
++			break;
++		case HOST_VSOCK_SHUTDOWN_SEND:
++			op = VSOCK_SHUTDOWN_SEND;
++			break;
++		case HOST_VSOCK_SHUTDOWN_RECEIVE | HOST_VSOCK_SHUTDOWN_SEND:
++			op = VSOCK_SHUTDOWN;
++			break;
++		default:
++			return;         /* shuts nothing down */
++		}
++		break;
++	case HOST_VSOCK_PAYLOAD:
++		if (h->len == 0) {
++			return;
++		}
++		op = VSOCK_PAYLOAD;
++		if (mbuf_allocpacket(MBUF_WAITOK, h->len, NULL, &m) != 0 ||
++		    mbuf_copyback(m, 0, h->len, wasm_vsock_in.payload, MBUF_WAITOK) != 0) {
++			/* a stream with a hole in it is of no use */
++			printf("vsock: no memory for a packet of %u bytes\n", size);
++			mbuf_freem(m);
++			m = NULL;
++			op = VSOCK_RESET;
++		}
++		break;
++	case HOST_VSOCK_CREDIT_UPDATE:
++		op = VSOCK_CREDIT_UPDATE;
++		break;
++	case HOST_VSOCK_CREDIT_REQUEST:
++		op = VSOCK_CREDIT_REQUEST;
++		break;
++	default:
++		printf("vsock: a packet of the unknown operation %u\n", h->op);
++		return;
++	}
++	/* an error is the peer's, which the protocol has told it */
++	(void)vsock_put_message(src, dst, op, h->buf_alloc, h->fwd_cnt, m, VSOCK_PROTO_STANDARD);
++}
++
++static void
++wasm_vsock_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		uint32_t size;
++
++		/* first the wait, then the question: a packet in between ends the wait */
++		assert_wait(&wasm_vsock_arrived, THREAD_UNINT);
++		size = host_vsock_receive(&wasm_vsock_in, WASM_VSOCK_PACKET);
++		if (size == 0) {
++			thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		wasm_vsock_deliver(size);
++	}
++}
++
++void wasm_vsock_intr(void);
++/* The interrupt WASM_IRQ_VSOCK. */
++void
++wasm_vsock_intr(void)
++{
++	thread_wakeup(&wasm_vsock_arrived);
++}
++
++void wasm_vsock_init(void);
++/* Before the first program: a socket needs its transport from its start. */
++void
++wasm_vsock_init(void)
++{
++	thread_precedence_policy_data_t precedence = { 12 /* BASEPRI_PREEMPT_HIGH */ };
++	thread_t thread;
++
++	if (host_vsock_start(WASM_VSOCK_CID, WASM_VSOCK_PACKET) != 0) {
++		return;
++	}
++	if (vsock_add_transport(&wasm_vsock_transport) != 0 ||
++	    kernel_thread_start(wasm_vsock_thread, NULL, &thread) != KERN_SUCCESS) {
++		panic("vsock: the transport to the host does not start");
++	}
++	(void)thread_policy_set(thread, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence,
++	    THREAD_PRECEDENCE_POLICY_COUNT);
++	thread_deallocate(thread);
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 6eb3e8a..bcf0ae1 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1126,6 +1126,11 @@ bsd_autoconf(void)
+ 		}
+ 	}
+ 
++#if defined(__wasm__)
++	extern void wasm_vsock_init(void);
++	wasm_vsock_init();
++#endif
++
+ 	return IOKitBSDInit();
+ }
+ 
+diff --git a/bsd/kern/vsock_domain.c b/bsd/kern/vsock_domain.c
+index 6b81778..0dbb158 100644
+--- a/bsd/kern/vsock_domain.c
++++ b/bsd/kern/vsock_domain.c
+@@ -1316,6 +1316,12 @@ vsock_disconnect(struct socket *so)
+ 		return EINVAL;
+ 	}
+ 
++#if defined(__wasm__)
++	/* The end of the stream first: a reset alone is a failure to the host. */
++	if (so->so_state & SS_ISCONNECTED) {
++		(void)vsock_pcb_send_message(pcb, VSOCK_SHUTDOWN, NULL);
++	}
++#endif
+ 	return vsock_disconnect_pcb(pcb);
+ }
+ 
+diff --git a/osfmk/wasm/guest_cpu.h b/osfmk/wasm/guest_cpu.h
+index 3cce860..3894942 100644
+--- a/osfmk/wasm/guest_cpu.h
++++ b/osfmk/wasm/guest_cpu.h
+@@ -68,6 +68,14 @@ struct guest_event {
+ __guest_cpu_import(set_interrupt_word)
+ void guest_cpu_set_interrupt_word(volatile uint32_t *word);
+ 
++/*
++ * Give the bits of that word and leave it 0, in one atomic step.  The host
++ * sets bits from threads of its own, and the kernel, which is built without
++ * the atomic instructions of Wasm, could lose one it exchanged by itself.
++ */
++__guest_cpu_import(take_interrupts)
++uint32_t guest_cpu_take_interrupts(void);
++
+ /*
+  * Run guest code from regs, at most budget instructions, until an event;
+  * regs then has the registers at it.  The exclusive monitor is open at the
+diff --git a/osfmk/wasm/machdep.c b/osfmk/wasm/machdep.c
+index dfd6d0b..c796c62 100644
+--- a/osfmk/wasm/machdep.c
++++ b/osfmk/wasm/machdep.c
+@@ -35,6 +35,7 @@
+ #include <wasm/cpu_internal.h>
+ #include <wasm/machine_cpu.h>
+ #include <wasm/misc_protos.h>
++#include <wasm/guest_cpu.h>
+ #include <wasm/wasi.h>
+ #include <pexpert/pexpert.h>
+ #include <IOKit/IOPlatformExpert.h>
+@@ -442,10 +443,11 @@ ml_install_interrupt_handler(void *nub, int source, void *target,
+ bool
+ wasm_interrupts_pending(void)
+ {
+-	return wasm_host_irqs != 0 || wasm_timer_due();
++	return wasm_host_irqs != 0 || wasm_own_irqs != 0 || wasm_timer_due();
+ }
+ 
+ extern void wasm_console_intr(void);
++extern void wasm_vsock_intr(void);
+ 
+ void
+ wasm_take_interrupts(unsigned int is_user_context)
+@@ -458,10 +460,17 @@ wasm_take_interrupts(unsigned int is_user_context)
+ 	cdp->cpu_int_state = (void *)1;
+ 	current_thread()->machine.preemption_count++;
+ 
+-	irqs = __atomic_exchange_n(&wasm_host_irqs, 0, __ATOMIC_SEQ_CST);
++	irqs = wasm_own_irqs;
++	wasm_own_irqs = 0;
++	if (wasm_host_irqs != 0) {
++		irqs |= guest_cpu_take_interrupts();
++	}
+ 	if (irqs & (1U << WASM_IRQ_CONSOLE)) {
+ 		wasm_console_intr();
+ 	}
++	if (irqs & (1U << WASM_IRQ_VSOCK)) {
++		wasm_vsock_intr();
++	}
+ 	if (wasm_timer_due()) {
+ 		rtclock_intr(is_user_context);
+ 	}
+diff --git a/osfmk/wasm/wasi.c b/osfmk/wasm/wasi.c
+index 201b81a..0b36343 100644
+--- a/osfmk/wasm/wasi.c
++++ b/osfmk/wasm/wasi.c
+@@ -14,6 +14,7 @@
+ 
+ /* Exported to the host (it sets bits and reads the word). */
+ volatile uint32_t wasm_host_irqs __attribute__((used, aligned(8)));
++uint32_t wasm_own_irqs;
+ 
+ static struct {
+ 	uint8_t bounce[512];
+@@ -147,7 +148,7 @@ wasi_sub_clock(struct wasi_subscription *s, uint64_t timeout_ns)
+ static void
+ wasi_raise_console_irq(void)
+ {
+-	wasm_host_irqs |= 1U << WASM_IRQ_CONSOLE;
++	wasm_own_irqs |= 1U << WASM_IRQ_CONSOLE;
+ }
+ 
+ bool
+diff --git a/osfmk/wasm/wasi.h b/osfmk/wasm/wasi.h
+index 7fc74b3..d93c199 100644
+--- a/osfmk/wasm/wasi.h
++++ b/osfmk/wasm/wasi.h
+@@ -117,7 +117,10 @@ void wasi_proc_exit(uint32_t rval) __wasi_import(proc_exit) __attribute__((noret
+ #define WASM_IRQ_NET            2       /* network frames queued */
+ #define WASM_IRQ_BLOCK          3       /* block completions */
+ #define WASM_IRQ_SYNC           4       /* write back all file systems */
++#define WASM_IRQ_VSOCK          5       /* packets of AF_VSOCK queued */
+ extern volatile uint32_t wasm_host_irqs;
++/* The bits the kernel raises itself: the word above is written by the host alone. */
++extern uint32_t wasm_own_irqs;
+ 
+ /* wasi.c */
+ extern uint64_t wasm_clock_monotonic(void);

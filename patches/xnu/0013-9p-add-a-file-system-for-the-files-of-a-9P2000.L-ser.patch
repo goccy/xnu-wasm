@@ -1,0 +1,2379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:34:57 +0900
+Subject: [PATCH] 9p: add a file system for the files of a 9P2000.L server
+
+It is mounted with a connected socket, and is how programs reach directories
+of the host.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/conf/files.wasm    |    1 +
+ bsd/kern/bsd_init.c    |    5 +
+ bsd/miscfs/p9fs/p9fs.c | 2296 ++++++++++++++++++++++++++++++++++++++++
+ bsd/miscfs/p9fs/p9fs.h |   28 +
+ 4 files changed, 2330 insertions(+)
+ create mode 100644 bsd/miscfs/p9fs/p9fs.c
+ create mode 100644 bsd/miscfs/p9fs/p9fs.h
+
+diff --git a/bsd/conf/files.wasm b/bsd/conf/files.wasm
+index e37a5f1..695c461 100644
+--- a/bsd/conf/files.wasm
++++ b/bsd/conf/files.wasm
+@@ -12,3 +12,4 @@ bsd/dev/wasm/unix_signal.c	standard
+ bsd/dev/wasm/cpu_in_cksum.c	standard
+ bsd/dev/wasm/vsock.c		standard
+ bsd/miscfs/kwramfs/kwramfs.c	standard
++bsd/miscfs/p9fs/p9fs.c		standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bcf0ae1..f138c9c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1128,6 +1128,11 @@ bsd_autoconf(void)
+ 
+ #if defined(__wasm__)
+ 	extern void wasm_vsock_init(void);
++	extern int p9fs_init(void);
++	int error = p9fs_init();
++	if (error) {
++		printf("9p: vfs_fsadd: %d\n", error);
++	}
+ 	wasm_vsock_init();
+ #endif
+ 
+diff --git a/bsd/miscfs/p9fs/p9fs.c b/bsd/miscfs/p9fs/p9fs.c
+new file mode 100644
+index 0000000..0b57071
+--- /dev/null
++++ b/bsd/miscfs/p9fs/p9fs.c
+@@ -0,0 +1,2296 @@
++/*
++ * Copyright (c) 2026 goccy
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * 9p: files of a server that speaks 9P2000.L, over a connected socket
++ * (miscfs/p9fs/p9fs.h).  It is how programs reach directories of the host.
++ *
++ * Every operation asks the server, whose files others change too: names,
++ * attributes and what read(2) and write(2) move are not kept.  The pages of
++ * mapped files are: they are dropped when the file is opened, mapped or
++ * looked at and its version (the qid's) has changed, pages changed through a
++ * mapping are written before the next read of the file and when the last
++ * mapping goes, and write(2) changes the pages too.
++ *
++ * Requests: one at a time.  pm_lock covers the connection, all numbers of
++ * fids and what the nodes hold, and is held from a request to its reply.
++ * Nothing that may fault on a program's memory, or call back into the file
++ * system (vnode_create, vnode_put, UBC), is done with it.
++ *
++ * Nodes: a node is a file of the server that has a vnode, found by the path
++ * of its qid, and goes with that vnode.  n_fid names it by its path, which
++ * every lookup renews, since the file may have been renamed on the server.
++ * The fids it is open by, which work after its name is gone, stay from the
++ * first use until the vnode is not used any more.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/mount_internal.h>
++#include <sys/vnode_internal.h>
++#include <sys/dirent.h>
++#include <sys/stat.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/file.h>
++#include <sys/uio.h>
++#include <sys/ubc.h>
++#include <sys/ubc_internal.h>
++#include <sys/xattr.h>
++#include <sys/kauth.h>
++#include <sys/vfs_context.h>
++#include <sys/queue.h>
++#include <sys/ioctl.h>
++#include <sys/socketvar.h>
++#include <sys/kpi_socket.h>
++#include <kern/bits.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <mach/memory_object_types.h>
++#include <vfs/vfs_support.h>
++#include <miscfs/p9fs/p9fs.h>
++
++#define VOPFUNC                 int (*)(void *)
++
++#pragma mark the protocol
++
++/* Requests; a reply's type is its request's plus one. */
++enum p9_type {
++	P9_RLERROR = 7,
++	P9_TSTATFS = 8,
++	P9_TLOPEN = 12,
++	P9_TLCREATE = 14,
++	P9_TSYMLINK = 16,
++	P9_TREADLINK = 22,
++	P9_TGETATTR = 24,
++	P9_TSETATTR = 26,
++	P9_TREADDIR = 40,
++	P9_TFSYNC = 50,
++	P9_TLINK = 70,
++	P9_TMKDIR = 72,
++	P9_TRENAMEAT = 74,
++	P9_TUNLINKAT = 76,
++	P9_TVERSION = 100,
++	P9_TATTACH = 104,
++	P9_TWALK = 110,
++	P9_TREAD = 116,
++	P9_TWRITE = 118,
++	P9_TCLUNK = 120,
++};
++
++#define P9_VERSION              "9P2000.L"
++#define P9_NOTAG                0xffff
++#define P9_TAG                  1
++#define P9_NONUNAME             0xffffffffu
++
++#define P9_HEADER               7       /* size[4] type[1] tag[2] */
++#define P9_QID                  13      /* type[1] version[4] path[8] */
++#define P9_GETATTR_REPLY        153
++#define P9_DIRENT               24      /* qid offset[8] type[1] name[2 + n] */
++
++/* The largest message: what the hosts' servers of 9P take over a socket. */
++#define P9_MSIZE                (128u << 10)
++#define P9_MINMSIZE             8192u
++/* A write's fields before its data, which are more than a read's reply has. */
++#define P9_IOHEADER             (P9_HEADER + 4 + 8 + 4)
++
++#define P9_QTDIR                0x80
++#define P9_QTSYMLINK            0x02
++
++#define P9_GETATTR_BASIC        0x7ffull
++
++#define P9_SETATTR_MODE         0x1
++#define P9_SETATTR_UID          0x2
++#define P9_SETATTR_GID          0x4
++#define P9_SETATTR_SIZE         0x8
++#define P9_SETATTR_ATIME        0x10
++#define P9_SETATTR_MTIME        0x20
++#define P9_SETATTR_ATIME_SET    0x80
++#define P9_SETATTR_MTIME_SET    0x100
++
++/* Linux's numbers, which 9P2000.L has */
++#define P9_O_RDONLY             0
++#define P9_O_WRONLY             1
++#define P9_O_RDWR               2
++#define P9_O_CREAT              0100
++#define P9_O_EXCL               0200
++#define P9_O_DIRECTORY          0200000
++#define P9_AT_REMOVEDIR         0x200
++
++#define P9_MAXNAME              255
++/* The largest request without data: two names, or a name and a link's target. */
++#define P9_BUFFER               (P9_HEADER + 64 + 2 * P9_MAXNAME + MAXPATHLEN)
++/* Pages of one request at most, and the parts of a reply. */
++#define P9_MAXPAGES             ((int)(P9_MSIZE / 4096))
++
++struct p9_qid {
++	uint8_t  type;
++	uint32_t version;
++	uint64_t path;
++};
++
++struct p9_attr {
++	struct p9_qid qid;
++	uint32_t mode, uid, gid;
++	uint64_t nlink, size, blksize, blocks;
++	struct timespec atime, mtime, ctime;
++};
++
++#pragma mark state
++
++#define P9_NOFID                0xffffffffu
++#define P9_ROOTFID              0u
++#define P9_MAXFIDS              (1u << 18)
++
++/* What a node is open for. */
++enum { P9_READ, P9_WRITE, P9_USES };
++
++struct p9_node {
++	LIST_ENTRY(p9_node) n_hash;
++	bool             n_hashed;
++	bool             n_creating;    /* its vnode is being made */
++	enum vtype       n_type;
++	uint64_t         n_path;        /* of its qid */
++	uint32_t         n_version;     /* of its qid when its pages were read; n_size_lock */
++	uint32_t         n_fid;
++	uint32_t         n_open[P9_USES];       /* fids, or P9_NOFID; both may be one */
++	vnode_t          n_vnode;
++	uint32_t         n_vid;
++	lck_mtx_t        n_size_lock;   /* one change of the size at a time; before pm_lock */
++};
++
++LIST_HEAD(p9_nodes, p9_node);
++
++struct p9_mount {
++	lck_mtx_t        pm_lock;
++	socket_t         pm_socket;
++	uint32_t         pm_msize;
++	int              pm_error;      /* set once the connection is of no more use */
++	struct p9_qid    pm_root;
++	struct p9_nodes *pm_nodes;
++	u_long           pm_nodemask;
++	bitmap_t        *pm_free;       /* the fids not in use */
++	uint8_t          pm_buf[P9_BUFFER];
++};
++
++static LCK_GRP_DECLARE(p9_lck_grp, P9FS_NAME);
++static int (**p9_vnodeop_p)(void *);
++
++#define VTOP9(vp)               ((struct p9_node *)vnode_fsnode(vp))
++#define MPTOP9(mp)              ((struct p9_mount *)vfs_fsprivate(mp))
++#define VTOP9M(vp)              MPTOP9(vnode_mount(vp))
++
++#pragma mark messages
++
++/* A request being written to, or a reply being read from, pm_buf. */
++struct p9_msg {
++	uint8_t *at;
++	uint8_t *end;
++	bool     bad;           /* it ended before a field did */
++};
++
++static uint8_t *
++p9_field(struct p9_msg *m, size_t n)
++{
++	uint8_t *p = m->at;
++
++	if (m->bad || (size_t)(m->end - m->at) < n) {
++		m->bad = true;
++		return NULL;
++	}
++	m->at += n;
++	return p;
++}
++
++static void
++p9_put(struct p9_msg *m, uint64_t v, size_t n)
++{
++	uint8_t *p = p9_field(m, n);
++
++	for (size_t i = 0; p != NULL && i < n; i++) {
++		p[i] = (uint8_t)(v >> (8 * i));
++	}
++}
++
++static uint64_t
++p9_get(struct p9_msg *m, size_t n)
++{
++	const uint8_t *p = p9_field(m, n);
++	uint64_t v = 0;
++
++	for (size_t i = 0; p != NULL && i < n; i++) {
++		v |= (uint64_t)p[i] << (8 * i);
++	}
++	return v;
++}
++
++#define p9_put8(m, v)           p9_put(m, v, 1)
++#define p9_put16(m, v)          p9_put(m, v, 2)
++#define p9_put32(m, v)          p9_put(m, v, 4)
++#define p9_put64(m, v)          p9_put(m, v, 8)
++#define p9_get8(m)              ((uint8_t)p9_get(m, 1))
++#define p9_get16(m)             ((uint16_t)p9_get(m, 2))
++#define p9_get32(m)             ((uint32_t)p9_get(m, 4))
++#define p9_get64(m)             p9_get(m, 8)
++
++static void
++p9_put_string(struct p9_msg *m, const char *s, size_t len)
++{
++	uint8_t *p;
++
++	if (len > UINT16_MAX) {
++		m->bad = true;
++		return;
++	}
++	p9_put16(m, len);
++	p = p9_field(m, len);
++	if (p != NULL) {
++		memcpy(p, s, len);
++	}
++}
++
++static struct p9_qid
++p9_get_qid(struct p9_msg *m)
++{
++	struct p9_qid q;
++
++	q.type = p9_get8(m);
++	q.version = p9_get32(m);
++	q.path = p9_get64(m);
++	return q;
++}
++
++static struct timespec
++p9_get_time(struct p9_msg *m)
++{
++	struct timespec ts;
++
++	ts.tv_sec = (time_t)p9_get64(m);
++	ts.tv_nsec = (long)p9_get64(m);
++	return ts;
++}
++
++/* This system's number for an error the server gives by Linux's. */
++static int
++p9_errno(uint32_t linux_errno)
++{
++	switch (linux_errno) {
++	case 0:
++		return EIO;     /* an error that is none */
++	case 11:
++		return EAGAIN;
++	case 35:
++		return EDEADLK;
++	case 36:
++		return ENAMETOOLONG;
++	case 37:
++		return ENOLCK;
++	case 38:
++		return ENOSYS;
++	case 39:
++		return ENOTEMPTY;
++	case 40:
++		return ELOOP;
++	case 71:
++		return EPROTO;
++	case 75:
++		return EOVERFLOW;
++	case 84:
++		return EILSEQ;
++	case 95:
++		return ENOTSUP;
++	case 110:
++		return ETIMEDOUT;
++	case 116:
++		return ESTALE;
++	case 122:
++		return EDQUOT;
++	}
++	/* up to ERANGE the numbers are the same but for EAGAIN */
++	return linux_errno <= 34 ? (int)linux_errno : EIO;
++}
++
++#pragma mark the connection
++
++/* Send all of iov, or say why not.  pm_lock held. */
++static int
++p9_send(struct p9_mount *pm, struct iovec *iov, int count, size_t len)
++{
++	struct msghdr msg = { .msg_iov = iov, .msg_iovlen = count };
++	size_t sent = 0;
++	int error = sock_send(pm->pm_socket, &msg, 0, &sent);
++
++	return error == 0 && sent != len ? EPIPE : error;
++}
++
++/* Receive all of iov, or say why not.  pm_lock held. */
++static int
++p9_receive(struct p9_mount *pm, struct iovec *iov, int count, size_t len)
++{
++	struct msghdr msg = { .msg_iov = iov, .msg_iovlen = count };
++	size_t received = 0;
++	int error = sock_receive(pm->pm_socket, &msg, MSG_WAITALL, &received);
++
++	return error == 0 && received != len ? ECONNRESET : error;
++}
++
++/* Start the request of a type; its fields follow.  pm_lock held. */
++static struct p9_msg
++p9_request(struct p9_mount *pm)
++{
++	return (struct p9_msg){ .at = pm->pm_buf + P9_HEADER, .end = pm->pm_buf + sizeof(pm->pm_buf) };
++}
++
++/* Kernel memory a request's data comes from, or a reply's goes to. */
++struct p9_data {
++	const struct iovec *iov;
++	int                 count;
++	size_t              len;
++};
++
++/*
++ * Send the request in m, with out after its fields, and wait for the reply.
++ * m is then the reply's first head bytes, or all of it if it has fewer.  What
++ * comes after these goes to in, of which *in_len says how much came.  What is
++ * too long for in, as only a name can be, is ENAMETOOLONG.  pm_lock held.
++ */
++static int
++p9_call(struct p9_mount *pm, enum p9_type type, struct p9_msg *m, const struct p9_data *out,
++    size_t head, const struct p9_data *in, size_t *in_len)
++{
++	struct iovec iov[1 + P9_MAXPAGES];
++	uint8_t *buf = pm->pm_buf;
++	size_t len = (size_t)(m->at - buf), rest;
++	uint32_t size, ecode = 0;
++	int count = 1, error;
++	uint16_t tag = type == P9_TVERSION ? P9_NOTAG : P9_TAG;
++	struct p9_msg h = { .at = buf, .end = buf + P9_HEADER };
++
++	if (m->bad) {
++		return ENAMETOOLONG;    /* only names have a length of their own */
++	}
++	if (pm->pm_error) {
++		return pm->pm_error;
++	}
++	size = (uint32_t)(len + (out ? out->len : 0));
++	p9_put32(&h, size);
++	p9_put8(&h, type);
++	p9_put16(&h, tag);
++	iov[0] = (struct iovec){ .iov_base = buf, .iov_len = len };
++	if (out) {
++		memcpy(&iov[1], out->iov, (size_t)out->count * sizeof(iov[0]));
++		count += out->count;
++	}
++	error = p9_send(pm, iov, count, size);
++	if (error) {
++		goto broken;
++	}
++
++	iov[0] = (struct iovec){ .iov_base = buf, .iov_len = P9_HEADER };
++	error = p9_receive(pm, iov, 1, P9_HEADER);
++	if (error) {
++		goto broken;
++	}
++	h.at = buf;
++	size = p9_get32(&h);
++	uint8_t reply = p9_get8(&h);
++	if (size < P9_HEADER || p9_get16(&h) != tag || (reply != type + 1 && reply != P9_RLERROR)) {
++		error = EPROTO;
++		goto broken;
++	}
++	rest = size - P9_HEADER;
++	if (reply == P9_RLERROR) {
++		head = 4;
++		in = NULL;
++	}
++	if (rest > MAX(pm->pm_msize, sizeof(pm->pm_buf))) {
++		error = EPROTO;
++		goto broken;
++	}
++	head = MIN(head, rest);
++	rest -= head;
++	if (rest > (in ? in->len : 0)) {
++		for (rest += head; rest > 0; rest -= len) {
++			len = MIN(rest, sizeof(pm->pm_buf));
++			iov[0] = (struct iovec){ .iov_base = buf, .iov_len = len };
++			error = p9_receive(pm, iov, 1, len);
++			if (error) {
++				goto broken;
++			}
++		}
++		return ENAMETOOLONG;
++	}
++	if (head + rest > 0) {
++		size_t left = rest;
++
++		iov[0] = (struct iovec){ .iov_base = buf, .iov_len = head };
++		count = 1;
++		for (int i = 0; left > 0; i++) {
++			iov[count] = in->iov[i];
++			iov[count].iov_len = MIN(iov[count].iov_len, left);
++			left -= iov[count++].iov_len;
++		}
++		error = p9_receive(pm, iov, count, head + rest);
++		if (error) {
++			goto broken;
++		}
++	}
++	*m = (struct p9_msg){ .at = buf, .end = buf + head };
++	if (in_len) {
++		*in_len = rest;
++	}
++	if (reply == P9_RLERROR) {
++		ecode = p9_get32(m);
++		return p9_errno(ecode);
++	}
++	return 0;
++
++broken:
++	/* what follows on the connection is not known any more */
++	printf("9p: the connection to the server is lost: %d\n", error);
++	pm->pm_error = EIO;
++	return EIO;
++}
++
++/* For replies that fit in pm_buf.  pm_lock held. */
++static int
++p9_simple(struct p9_mount *pm, enum p9_type type, struct p9_msg *m, size_t reply)
++{
++	int error = p9_call(pm, type, m, NULL, reply, NULL, NULL);
++
++	if (error == 0 && (size_t)(m->end - m->at) != reply) {
++		error = EPROTO;
++	}
++	return error;
++}
++
++#pragma mark requests
++
++/* All of these: pm_lock held. */
++
++static int
++p9_fid_alloc(struct p9_mount *pm, uint32_t *fidp)
++{
++	int fid = bitmap_lsb_first(pm->pm_free, P9_MAXFIDS);
++
++	if (fid < 0) {
++		return ENFILE;
++	}
++	bitmap_clear(pm->pm_free, (uint)fid);
++	*fidp = (uint32_t)fid;
++	return 0;
++}
++
++static void
++p9_fid_free(struct p9_mount *pm, uint32_t fid)
++{
++	bitmap_set(pm->pm_free, fid);
++}
++
++/* Give a fid back.  The server forgets it whatever it answers. */
++static int
++p9_clunk(struct p9_mount *pm, uint32_t fid)
++{
++	struct p9_msg m = p9_request(pm);
++	int error;
++
++	if (fid == P9_NOFID || fid == P9_ROOTFID) {
++		return 0;
++	}
++	p9_put32(&m, fid);
++	error = p9_simple(pm, P9_TCLUNK, &m, 0);
++	p9_fid_free(pm, fid);
++	return error;
++}
++
++/* A new fid for the name in the directory of fid, or for fid's own file (name NULL). */
++static int
++p9_walk(struct p9_mount *pm, uint32_t fid, const char *name, size_t len, uint32_t *newp, struct p9_qid *qid)
++{
++	struct p9_msg m;
++	size_t reply = 2 + (name ? P9_QID : 0);
++	int error = p9_fid_alloc(pm, newp);
++
++	if (error) {
++		return error;
++	}
++	m = p9_request(pm);
++	p9_put32(&m, fid);
++	p9_put32(&m, *newp);
++	p9_put16(&m, name ? 1 : 0);
++	if (name) {
++		p9_put_string(&m, name, len);
++	}
++	error = p9_simple(pm, P9_TWALK, &m, reply);
++	if (error == 0 && p9_get16(&m) != (name ? 1 : 0)) {
++		error = EPROTO;
++	}
++	if (error) {
++		p9_fid_free(pm, *newp);
++		*newp = P9_NOFID;
++		return error;
++	}
++	if (name) {
++		*qid = p9_get_qid(&m);
++	}
++	return 0;
++}
++
++static int
++p9_getattr(struct p9_mount *pm, uint32_t fid, struct p9_attr *a)
++{
++	struct p9_msg m = p9_request(pm);
++	int error;
++
++	p9_put32(&m, fid);
++	p9_put64(&m, P9_GETATTR_BASIC);
++	error = p9_simple(pm, P9_TGETATTR, &m, P9_GETATTR_REPLY);
++	if (error) {
++		return error;
++	}
++	(void)p9_get64(&m);             /* which are valid: the basic ones are */
++	a->qid = p9_get_qid(&m);
++	a->mode = p9_get32(&m);
++	a->uid = p9_get32(&m);
++	a->gid = p9_get32(&m);
++	a->nlink = p9_get64(&m);
++	(void)p9_get64(&m);             /* rdev */
++	a->size = p9_get64(&m);
++	a->blksize = p9_get64(&m);
++	a->blocks = p9_get64(&m);
++	a->atime = p9_get_time(&m);
++	a->mtime = p9_get_time(&m);
++	a->ctime = p9_get_time(&m);
++	return a->size > INT64_MAX ? EOVERFLOW : 0;
++}
++
++/* Which of the attributes in a to set is in valid (P9_SETATTR_). */
++static int
++p9_setattr(struct p9_mount *pm, uint32_t fid, uint32_t valid, const struct p9_attr *a)
++{
++	struct p9_msg m = p9_request(pm);
++
++	p9_put32(&m, fid);
++	p9_put32(&m, valid);
++	p9_put32(&m, a->mode);
++	p9_put32(&m, a->uid);
++	p9_put32(&m, a->gid);
++	p9_put64(&m, a->size);
++	p9_put64(&m, (uint64_t)a->atime.tv_sec);
++	p9_put64(&m, (uint64_t)a->atime.tv_nsec);
++	p9_put64(&m, (uint64_t)a->mtime.tv_sec);
++	p9_put64(&m, (uint64_t)a->mtime.tv_nsec);
++	return p9_simple(pm, P9_TSETATTR, &m, 0);
++}
++
++/* A new fid for fid's file, open as flags say. */
++static int
++p9_open(struct p9_mount *pm, uint32_t fid, uint32_t flags, uint32_t *newp)
++{
++	struct p9_msg m;
++	int error = p9_walk(pm, fid, NULL, 0, newp, NULL);
++
++	if (error) {
++		return error;
++	}
++	m = p9_request(pm);
++	p9_put32(&m, *newp);
++	p9_put32(&m, flags);
++	error = p9_simple(pm, P9_TLOPEN, &m, P9_QID + 4);
++	if (error) {
++		(void)p9_clunk(pm, *newp);
++		*newp = P9_NOFID;
++	}
++	return error;
++}
++
++/*
++ * Read at off into data, or write data there; *donep says how much that was.
++ * A request takes at most p9_iomax bytes.
++ */
++static int
++p9_transfer(struct p9_mount *pm, uint32_t fid, enum p9_type type, uint64_t off, const struct p9_data *data, size_t *donep)
++{
++	struct p9_msg m = p9_request(pm);
++	bool reading = type == P9_TREAD || type == P9_TREADDIR;
++	size_t came = 0;
++	uint32_t count;
++	int error;
++
++	p9_put32(&m, fid);
++	p9_put64(&m, off);
++	p9_put32(&m, data->len);
++	error = p9_call(pm, type, &m, reading ? NULL : data, 4, reading ? data : NULL, &came);
++	if (error) {
++		return error;
++	}
++	count = p9_get32(&m);
++	if (m.bad || count > data->len || (reading && count != came)) {
++		return EPROTO;
++	}
++	*donep = count;
++	return 0;
++}
++
++/* The most one request moves: whole pages. */
++static size_t
++p9_iomax(const struct p9_mount *pm)
++{
++	return trunc_page(pm->pm_msize - P9_IOHEADER);
++}
++
++/* A directory's change by name; symlink, mkdir and link answer differently. */
++static int
++p9_unlinkat(struct p9_mount *pm, uint32_t dfid, const struct componentname *cnp, uint32_t flags)
++{
++	struct p9_msg m = p9_request(pm);
++
++	p9_put32(&m, dfid);
++	p9_put_string(&m, cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++	p9_put32(&m, flags);
++	return p9_simple(pm, P9_TUNLINKAT, &m, 0);
++}
++
++#pragma mark nodes
++
++static struct p9_nodes *
++p9_bucket(struct p9_mount *pm, uint64_t path)
++{
++	return &pm->pm_nodes[(path ^ path >> 32) & pm->pm_nodemask];
++}
++
++/* pm_lock held */
++static void
++p9_unhash(struct p9_node *np)
++{
++	if (np->n_hashed) {
++		LIST_REMOVE(np, n_hash);
++		np->n_hashed = false;
++	}
++}
++
++/* Forget which numbers the files have, but for the root's.  pm_lock held. */
++static void
++p9_unhash_all(struct p9_mount *pm)
++{
++	struct p9_node *np, *next;
++
++	for (u_long i = 0; i <= pm->pm_nodemask; i++) {
++		LIST_FOREACH_SAFE(np, &pm->pm_nodes[i], n_hash, next) {
++			if (np->n_path != pm->pm_root.path) {
++				p9_unhash(np);
++			}
++		}
++	}
++}
++
++/* Make np the node of path, and of no other.  pm_lock held. */
++static void
++p9_rehash(struct p9_mount *pm, struct p9_node *np, uint64_t path)
++{
++	p9_unhash(np);
++	np->n_path = path;
++	LIST_INSERT_HEAD(p9_bucket(pm, path), np, n_hash);
++	np->n_hashed = true;
++}
++
++/* pm_lock held */
++static struct p9_node *
++p9_find(struct p9_mount *pm, uint64_t path)
++{
++	struct p9_node *np;
++
++	LIST_FOREACH(np, p9_bucket(pm, path), n_hash) {
++		if (np->n_path == path) {
++			return np;
++		}
++	}
++	return NULL;
++}
++
++static enum vtype
++p9_vtype(const struct p9_qid *qid)
++{
++	return qid->type & P9_QTDIR ? VDIR : qid->type & P9_QTSYMLINK ? VLNK : VREG;
++}
++
++/* Whether the file is gone, and its number another's, with the name n_fid has.  pm_lock held. */
++static bool
++p9_has_one_name(struct p9_mount *pm, const struct p9_node *np)
++{
++	struct p9_attr a;
++
++	return np->n_type == VDIR || p9_getattr(pm, np->n_fid, &a) != 0 || a.nlink <= 1;
++}
++
++/* Give back the fids np is open by.  pm_lock held. */
++static void
++p9_close(struct p9_mount *pm, struct p9_node *np)
++{
++	if (np->n_open[P9_WRITE] != np->n_open[P9_READ]) {
++		(void)p9_clunk(pm, np->n_open[P9_WRITE]);
++	}
++	(void)p9_clunk(pm, np->n_open[P9_READ]);
++	np->n_open[P9_READ] = np->n_open[P9_WRITE] = P9_NOFID;
++}
++
++/* The fid that works longest.  pm_lock held. */
++static uint32_t
++p9_any_fid(const struct p9_node *np)
++{
++	if (np->n_type == VREG) {
++		for (int use = 0; use < P9_USES; use++) {
++			if (np->n_open[use] != P9_NOFID) {
++				return np->n_open[use];
++			}
++		}
++	}
++	return np->n_fid;
++}
++
++/* Have np open for reading, for writing or for both.  pm_lock held. */
++static int
++p9_need_open(struct p9_mount *pm, struct p9_node *np, bool reading, bool writing)
++{
++	uint32_t fid;
++	int error;
++
++	reading = reading && np->n_open[P9_READ] == P9_NOFID;
++	writing = writing && np->n_open[P9_WRITE] == P9_NOFID;
++	if (!reading && !writing) {
++		return 0;
++	}
++	error = p9_open(pm, np->n_fid, np->n_type == VDIR ? P9_O_DIRECTORY :
++	    !writing ? P9_O_RDONLY : reading ? P9_O_RDWR : P9_O_WRONLY, &fid);
++	if (error) {
++		return error;
++	}
++	if (reading) {
++		np->n_open[P9_READ] = fid;
++	}
++	if (writing) {
++		np->n_open[P9_WRITE] = fid;
++	}
++	return 0;
++}
++
++static void
++p9_node_free(struct p9_node *np)
++{
++	lck_mtx_destroy(&np->n_size_lock, &p9_lck_grp);
++	kfree_type(struct p9_node, np);
++}
++
++/*
++ * The vnode, with an iocount, of the file with this qid, by the name cnp in
++ * dvp if these are given.  fid names it; open, if not P9_NOFID, is one it is
++ * open by for reading and writing.  Both are the node's from here on, or are
++ * given back.
++ */
++static int
++p9_vnode_get(mount_t mp, const struct p9_qid *qid, uint32_t fid, uint32_t open, vnode_t dvp,
++    struct componentname *cnp, vnode_t *vpp)
++{
++	struct p9_mount *pm = MPTOP9(mp);
++	struct vnode_fsparam vfsp;
++	struct p9_node *np, *new = NULL;
++	vnode_t vp;
++	uint32_t vid;
++	int error;
++
++	*vpp = NULLVP;
++	lck_mtx_lock(&pm->pm_lock);
++	for (;;) {
++		np = p9_find(pm, qid->path);
++		if (np != NULL && np->n_type != p9_vtype(qid)) {
++			/* the number is another file's now */
++			p9_unhash(np);
++			np = NULL;
++		}
++		if (np == NULL) {
++			if (new != NULL) {
++				break;
++			}
++			lck_mtx_unlock(&pm->pm_lock);
++			new = kalloc_type(struct p9_node, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++			lck_mtx_init(&new->n_size_lock, &p9_lck_grp, LCK_ATTR_NULL);
++			lck_mtx_lock(&pm->pm_lock);
++			continue;
++		}
++		if (np->n_creating) {
++			(void)msleep(pm->pm_nodes, &pm->pm_lock, PINOD, "9pnew", NULL);
++			continue;
++		}
++		vp = np->n_vnode;
++		vid = np->n_vid;
++		lck_mtx_unlock(&pm->pm_lock);
++		error = vnode_getwithvid(vp, vid);
++		lck_mtx_lock(&pm->pm_lock);
++		if (error == 0) {
++			/* np lives as long as its vnode, but may be another file's */
++			if (!np->n_hashed || np->n_path != qid->path) {
++				lck_mtx_unlock(&pm->pm_lock);
++				vnode_put(vp);
++				lck_mtx_lock(&pm->pm_lock);
++				continue;
++			}
++			if (np->n_fid != fid) {
++				(void)p9_clunk(pm, np->n_fid);
++				np->n_fid = fid;
++			}
++			if (open != P9_NOFID) {
++				p9_close(pm, np);
++				np->n_open[P9_READ] = np->n_open[P9_WRITE] = open;
++			}
++			lck_mtx_unlock(&pm->pm_lock);
++			if (new) {
++				p9_node_free(new);
++			}
++			if (cnp) {
++				vnode_update_identity(vp, dvp, cnp->cn_nameptr, cnp->cn_namelen, cnp->cn_hash,
++				    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
++			}
++			*vpp = vp;
++			return 0;
++		}
++		/* on its way out: p9_vnop_reclaim lets go of the node */
++		np = p9_find(pm, qid->path);
++		if (np != NULL && np->n_vnode == vp && np->n_vid == vid) {
++			(void)msleep(pm->pm_nodes, &pm->pm_lock, PINOD, "9pold", NULL);
++		}
++	}
++	np = new;
++	np->n_type = p9_vtype(qid);
++	np->n_version = qid->version;
++	np->n_fid = fid;
++	np->n_open[P9_READ] = np->n_open[P9_WRITE] = open;
++	np->n_creating = true;
++	p9_rehash(pm, np, qid->path);
++
++	struct p9_attr a = { .size = 0 };
++	error = np->n_type == VREG ? p9_getattr(pm, p9_any_fid(np), &a) : 0;
++	lck_mtx_unlock(&pm->pm_lock);
++
++	if (error == 0) {
++		bzero(&vfsp, sizeof(vfsp));
++		vfsp.vnfs_mp = mp;
++		vfsp.vnfs_vtype = np->n_type;
++		vfsp.vnfs_str = P9FS_NAME;
++		vfsp.vnfs_dvp = dvp;
++		vfsp.vnfs_fsnode = np;
++		vfsp.vnfs_vops = p9_vnodeop_p;
++		vfsp.vnfs_markroot = qid->path == pm->pm_root.path;
++		vfsp.vnfs_filesize = (off_t)a.size;
++		vfsp.vnfs_cnp = cnp;
++		vfsp.vnfs_flags = VNFS_ADDFSREF | VNFS_NOCACHE | VNFS_CANTCACHE;
++		error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &vp);
++	}
++
++	lck_mtx_lock(&pm->pm_lock);
++	np->n_creating = false;
++	if (error == 0) {
++		np->n_vnode = vp;
++		np->n_vid = vnode_vid(vp);
++	} else {
++		p9_unhash(np);
++		p9_close(pm, np);
++		(void)p9_clunk(pm, np->n_fid);
++	}
++	wakeup(pm->pm_nodes);
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error) {
++		p9_node_free(np);
++		return error;
++	}
++	*vpp = vp;
++	return 0;
++}
++
++#pragma mark cached pages
++
++/* Write what mappings changed, and drop all pages if flags has UBC_INVALIDATE. */
++static int
++p9_push(vnode_t vp, int flags)
++{
++	off_t size = ubc_getsize(vp);
++
++	if (size == 0 || !ubc_pages_resident(vp)) {
++		return 0;
++	}
++	return ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY | UBC_SYNC | flags);
++}
++
++/*
++ * Have the pages there are of a range hold data, which the file has by now.
++ * They are written again: one of them may have been written with what it held
++ * before, after data was.
++ */
++static void
++p9_update_pages(vnode_t vp, off_t off, const uint8_t *data, size_t len)
++{
++	off_t start = trunc_page_64(off);
++	size_t size = (size_t)(round_page_64(off + (off_t)len) - start);
++	upl_page_info_t *pl;
++	upl_t upl;
++
++	if (!ubc_pages_resident(vp)) {
++		return;
++	}
++	if (ubc_create_upl_kernel(vp, start, (int)size, &upl, &pl, UPL_SET_LITE | UPL_WILL_MODIFY,
++	    VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
++		panic("9p: ubc_create_upl_kernel");
++	}
++	for (size_t o = 0; o < size; o += PAGE_SIZE) {
++		int index = (int)(o / PAGE_SIZE);
++		size_t in_page = o == 0 ? (size_t)(off - start) : 0;
++		size_t n = MIN(PAGE_SIZE - in_page, len);
++
++		if (upl_valid_page(pl, index)) {
++			memcpy((uint8_t *)(uintptr_t)ptoa_64(upl_phys_page(pl, index)) + in_page, data, n);
++			ubc_upl_commit_range(upl, (upl_offset_t)o, PAGE_SIZE, UPL_COMMIT_SET_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++		} else {
++			ubc_upl_abort_range(upl, (upl_offset_t)o, PAGE_SIZE, UPL_ABORT_FREE_ON_EMPTY);
++		}
++		data += n;
++		len -= n;
++	}
++}
++
++/* Have the cache follow the file, whose attributes are a.  n_size_lock held. */
++static void
++p9_refresh(vnode_t vp, struct p9_node *np, const struct p9_attr *a)
++{
++	if (np->n_type != VREG) {
++		return;
++	}
++	/* pages that cannot be written stay, and are tried again the next time */
++	if (np->n_version != a->qid.version && p9_push(vp, UBC_INVALIDATE) == 0) {
++		np->n_version = a->qid.version;
++	}
++	if (ubc_getsize(vp) != (off_t)a->size) {
++		(void)ubc_setsize(vp, (off_t)a->size);
++	}
++}
++
++/* np's attributes, which its cache follows. */
++static int
++p9_attributes(vnode_t vp, struct p9_attr *a)
++{
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++	int error;
++
++	/* a size that a write changes meanwhile must not become the cache's */
++	lck_mtx_lock(&np->n_size_lock);
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_getattr(pm, p9_any_fid(np), a);
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == 0) {
++		p9_refresh(vp, np, a);
++	}
++	lck_mtx_unlock(&np->n_size_lock);
++	return error;
++}
++
++#pragma mark names
++
++static int
++p9_vnop_lookup(struct vnop_lookup_args *ap)
++{
++	vnode_t dvp = ap->a_dvp;
++	struct componentname *cnp = ap->a_cnp;
++	struct p9_mount *pm = VTOP9M(dvp);
++	struct p9_qid qid;
++	uint32_t fid;
++	int error;
++
++	*ap->a_vpp = NULLVP;
++	if (vnode_vtype(dvp) != VDIR) {
++		return ENOTDIR;
++	}
++	if (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') {
++		error = vnode_get(dvp);
++		if (error == 0) {
++			*ap->a_vpp = dvp;
++		}
++		return error;
++	}
++	if (cnp->cn_flags & ISDOTDOT) {
++		*ap->a_vpp = vnode_getparent(dvp);
++		if (*ap->a_vpp != NULLVP) {
++			return 0;
++		}
++	} else if (cnp->cn_namelen > P9_MAXNAME) {
++		return ENAMETOOLONG;
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_walk(pm, VTOP9(dvp)->n_fid, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &fid, &qid);
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
++	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
++		return EJUSTRETURN;
++	}
++	if (error) {
++		return error;
++	}
++	if (cnp->cn_flags & ISDOTDOT) {
++		return p9_vnode_get(vnode_mount(dvp), &qid, fid, P9_NOFID, NULLVP, NULL, ap->a_vpp);
++	}
++	return p9_vnode_get(vnode_mount(dvp), &qid, fid, P9_NOFID, dvp, cnp, ap->a_vpp);
++}
++
++/* The mode a new file is made with; the owner is the server's to say. */
++static uint32_t
++p9_new_mode(struct vnode_attr *vap, uint32_t otherwise)
++{
++	uint32_t mode = VATTR_IS_ACTIVE(vap, va_mode) ? vap->va_mode & ALLPERMS : otherwise;
++
++	VATTR_SET_SUPPORTED(vap, va_mode);
++	VATTR_SET_SUPPORTED(vap, va_uid);
++	VATTR_SET_SUPPORTED(vap, va_gid);
++	VATTR_SET_SUPPORTED(vap, va_type);
++	return mode;
++}
++
++/* The vnode of a file just made, open by open. */
++static int
++p9_made(vnode_t dvp, struct componentname *cnp, uint32_t open, vnode_t *vpp)
++{
++	struct p9_mount *pm = VTOP9M(dvp);
++	struct p9_qid qid;
++	uint32_t fid;
++	int error;
++
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_walk(pm, VTOP9(dvp)->n_fid, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &fid, &qid);
++	if (error) {
++		(void)p9_clunk(pm, open);
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	return error ? error : p9_vnode_get(vnode_mount(dvp), &qid, fid, open, dvp, cnp, vpp);
++}
++
++static int
++p9_vnop_create(struct vnop_create_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_dvp);
++	struct componentname *cnp = ap->a_cnp;
++	struct p9_msg m;
++	uint32_t open;
++	int error;
++
++	*ap->a_vpp = NULLVP;
++	if (ap->a_vap->va_type != VREG) {
++		return ENOTSUP;         /* the server has no sockets */
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_walk(pm, VTOP9(ap->a_dvp)->n_fid, NULL, 0, &open, NULL);
++	if (error == 0) {
++		m = p9_request(pm);
++		p9_put32(&m, open);
++		p9_put_string(&m, cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++		/* a file that is there by now is EEXIST, which has the VFS look it up */
++		p9_put32(&m, P9_O_RDWR | P9_O_CREAT | P9_O_EXCL);
++		p9_put32(&m, p9_new_mode(ap->a_vap, 0644));
++		p9_put32(&m, 0);        /* gid */
++		error = p9_simple(pm, P9_TLCREATE, &m, P9_QID + 4);
++		if (error) {
++			(void)p9_clunk(pm, open);
++		}
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	return error ? error : p9_made(ap->a_dvp, cnp, open, ap->a_vpp);
++}
++
++static int
++p9_vnop_mkdir(struct vnop_mkdir_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_dvp);
++	struct componentname *cnp = ap->a_cnp;
++	struct p9_msg m;
++	int error;
++
++	*ap->a_vpp = NULLVP;
++	lck_mtx_lock(&pm->pm_lock);
++	m = p9_request(pm);
++	p9_put32(&m, VTOP9(ap->a_dvp)->n_fid);
++	p9_put_string(&m, cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++	p9_put32(&m, p9_new_mode(ap->a_vap, 0755));
++	p9_put32(&m, 0);                /* gid */
++	error = p9_simple(pm, P9_TMKDIR, &m, P9_QID);
++	lck_mtx_unlock(&pm->pm_lock);
++	return error ? error : p9_made(ap->a_dvp, cnp, P9_NOFID, ap->a_vpp);
++}
++
++static int
++p9_vnop_symlink(struct vnop_symlink_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_dvp);
++	struct componentname *cnp = ap->a_cnp;
++	struct p9_msg m;
++	int error;
++
++	*ap->a_vpp = NULLVP;
++	(void)p9_new_mode(ap->a_vap, 0777);
++	lck_mtx_lock(&pm->pm_lock);
++	m = p9_request(pm);
++	p9_put32(&m, VTOP9(ap->a_dvp)->n_fid);
++	p9_put_string(&m, cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++	p9_put_string(&m, ap->a_target, strlen(ap->a_target));
++	p9_put32(&m, 0);                /* gid */
++	error = p9_simple(pm, P9_TSYMLINK, &m, P9_QID);
++	lck_mtx_unlock(&pm->pm_lock);
++	return error ? error : p9_made(ap->a_dvp, cnp, P9_NOFID, ap->a_vpp);
++}
++
++static int
++p9_vnop_link(struct vnop_link_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_vp);
++	struct componentname *cnp = ap->a_cnp;
++	struct p9_msg m;
++	int error;
++
++	if (vnode_mount(ap->a_vp) != vnode_mount(ap->a_tdvp)) {
++		return EXDEV;
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	m = p9_request(pm);
++	p9_put32(&m, VTOP9(ap->a_tdvp)->n_fid);
++	p9_put32(&m, VTOP9(ap->a_vp)->n_fid);
++	p9_put_string(&m, cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++	error = p9_simple(pm, P9_TLINK, &m, 0);
++	lck_mtx_unlock(&pm->pm_lock);
++	return error;
++}
++
++/* A name of vp is gone from the server. */
++static void
++p9_removed(vnode_t vp)
++{
++	cache_purge(vp);
++	(void)vnode_recycle(vp);
++}
++
++static int
++p9_vnop_remove(struct vnop_remove_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_dvp);
++	bool last;
++	int error;
++
++	if (vnode_isdir(ap->a_vp)) {
++		return EPERM;
++	}
++	if ((ap->a_flags & VNODE_REMOVE_NODELETEBUSY) && vnode_isinuse(ap->a_vp, 0)) {
++		return EBUSY;
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	last = p9_has_one_name(pm, VTOP9(ap->a_vp));
++	error = p9_unlinkat(pm, VTOP9(ap->a_dvp)->n_fid, ap->a_cnp, 0);
++	if (error == 0 && last) {
++		p9_unhash(VTOP9(ap->a_vp));
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == 0) {
++		p9_removed(ap->a_vp);
++	}
++	return error;
++}
++
++static int
++p9_vnop_rmdir(struct vnop_rmdir_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_dvp);
++	int error;
++
++	lck_mtx_lock(&pm->pm_lock);
++	/* a server may not remove a directory that is open */
++	p9_close(pm, VTOP9(ap->a_vp));
++	error = p9_unlinkat(pm, VTOP9(ap->a_dvp)->n_fid, ap->a_cnp, P9_AT_REMOVEDIR);
++	if (error == 0) {
++		p9_unhash(VTOP9(ap->a_vp));
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == 0) {
++		p9_removed(ap->a_vp);
++	}
++	return error;
++}
++
++static int
++p9_vnop_rename(struct vnop_rename_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_fvp);
++	struct p9_node *np = VTOP9(ap->a_fvp);
++	vnode_t replaced = ap->a_tvp != ap->a_fvp ? ap->a_tvp : NULLVP;
++	struct p9_attr a;
++	struct p9_msg m;
++	bool last;
++	int error;
++
++	if (vnode_mount(ap->a_fvp) != vnode_mount(ap->a_tdvp) ||
++	    (ap->a_tvp && vnode_mount(ap->a_fvp) != vnode_mount(ap->a_tvp))) {
++		return EXDEV;
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	last = replaced && p9_has_one_name(pm, VTOP9(replaced));
++	m = p9_request(pm);
++	p9_put32(&m, VTOP9(ap->a_fdvp)->n_fid);
++	p9_put_string(&m, ap->a_fcnp->cn_nameptr, (size_t)ap->a_fcnp->cn_namelen);
++	p9_put32(&m, VTOP9(ap->a_tdvp)->n_fid);
++	p9_put_string(&m, ap->a_tcnp->cn_nameptr, (size_t)ap->a_tcnp->cn_namelen);
++	error = p9_simple(pm, P9_TRENAMEAT, &m, 0);
++	if (error == 0 && last) {
++		p9_unhash(VTOP9(replaced));
++	}
++	/* the number of a file may come from its path, which its fid has followed */
++	if (error == 0 && np->n_hashed && p9_getattr(pm, np->n_fid, &a) == 0 && a.qid.path != np->n_path) {
++		struct p9_node *other = p9_find(pm, a.qid.path);
++
++		if (other) {
++			p9_unhash(other);
++		}
++		if (np->n_type == VDIR) {
++			p9_unhash_all(pm);      /* so have the paths below it */
++		}
++		p9_rehash(pm, np, a.qid.path);
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == 0) {
++		cache_purge(ap->a_fvp);
++		if (replaced) {
++			p9_removed(replaced);
++		}
++	}
++	return error;
++}
++
++static int
++p9_vnop_readlink(struct vnop_readlink_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_vp);
++	char *target;
++	struct iovec iov = { .iov_len = MAXPATHLEN };
++	struct p9_data in = { .iov = &iov, .count = 1, .len = MAXPATHLEN };
++	struct p9_msg m;
++	size_t len = 0;
++	int error;
++
++	if (vnode_vtype(ap->a_vp) != VLNK) {
++		return EINVAL;
++	}
++	target = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++	iov.iov_base = target;
++	lck_mtx_lock(&pm->pm_lock);
++	m = p9_request(pm);
++	p9_put32(&m, VTOP9(ap->a_vp)->n_fid);
++	error = p9_call(pm, P9_TREADLINK, &m, NULL, 2, &in, &len);
++	if (error == 0 && p9_get16(&m) != len) {
++		error = EPROTO;
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error == 0) {
++		error = uiomove(target, (int)MIN((user_ssize_t)len, uio_resid(ap->a_uio)), ap->a_uio);
++	}
++	kfree_data(target, MAXPATHLEN);
++	return error;
++}
++
++/* One entry in the form the caller wants; its length, or 0 if left is too little for it. */
++static size_t
++p9_dirent(struct direntry *d, bool extended, const struct p9_qid *qid, uint64_t next, uint8_t type,
++    const uint8_t *name, size_t len, user_ssize_t left)
++{
++	size_t size;
++
++	if (extended) {
++		size = (offsetof(struct direntry, d_name) + len + 1 + 7) & ~7ul;
++		if ((user_ssize_t)size > left) {
++			return 0;
++		}
++		bzero(d, size);
++		d->d_ino = qid->path;
++		d->d_seekoff = next;
++		d->d_reclen = (uint16_t)size;
++		d->d_namlen = (uint16_t)len;
++		d->d_type = type;
++		memcpy(d->d_name, name, len);
++		return size;
++	}
++	struct dirent *o = (struct dirent *)d;
++	size = (offsetof(struct dirent, d_name) + len + 1 + 3) & ~3ul;
++	if ((user_ssize_t)size > left) {
++		return 0;
++	}
++	bzero(o, size);
++	o->d_ino = (ino_t)qid->path;
++	o->d_reclen = (uint16_t)size;
++	o->d_type = type;
++	o->d_namlen = (uint8_t)len;
++	memcpy(o->d_name, name, len);
++	return size;
++}
++
++/* The offset of a directory is the server's: that of the entry after the last one read. */
++static int
++p9_vnop_readdir(struct vnop_readdir_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_vp);
++	struct p9_node *np = VTOP9(ap->a_vp);
++	uio_t uio = ap->a_uio;
++	uint64_t off = (uint64_t)uio_offset(uio);
++	size_t size = MIN(p9_iomax(pm), (size_t)MAX(uio_resid(uio), PAGE_SIZE));
++	bool extended = ap->a_flags & VNODE_READDIR_EXTENDED, full = false, eof = false;
++	struct direntry *d;
++	uint8_t *buf;
++	int error = 0, n = 0;
++
++	if (np->n_type != VDIR) {
++		return ENOTDIR;
++	}
++	if (uio_offset(uio) < 0) {
++		return EINVAL;
++	}
++	buf = kalloc_data(size, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	d = kalloc_type(struct direntry, Z_WAITOK | Z_NOFAIL);
++	while (error == 0 && !full && !eof) {
++		struct iovec iov = { .iov_base = buf, .iov_len = size };
++		struct p9_data in = { .iov = &iov, .count = 1, .len = size };
++		size_t got = 0;
++
++		lck_mtx_lock(&pm->pm_lock);
++		error = p9_need_open(pm, np, true, false);
++		if (error == 0) {
++			error = p9_transfer(pm, np->n_open[P9_READ], P9_TREADDIR, off, &in, &got);
++		}
++		lck_mtx_unlock(&pm->pm_lock);
++		if (error) {
++			break;
++		}
++		eof = got == 0;
++		for (struct p9_msg m = { .at = buf, .end = buf + got }; m.at < m.end;) {
++			struct p9_qid qid = p9_get_qid(&m);
++			uint64_t next = p9_get64(&m);
++			uint8_t type = p9_get8(&m);
++			size_t len = p9_get16(&m);
++			const uint8_t *name = p9_field(&m, len);
++
++			if (m.bad) {
++				error = EPROTO;
++				break;
++			}
++			if (len > P9_MAXNAME) {
++				off = next;     /* no program could name it */
++				continue;
++			}
++			size_t reclen = p9_dirent(d, extended, &qid, next, type, name, len, uio_resid(uio));
++			if (reclen == 0) {
++				full = true;
++				break;
++			}
++			error = uiomove((caddr_t)d, (int)reclen, uio);
++			if (error) {
++				break;
++			}
++			off = next;
++			n++;
++		}
++	}
++	kfree_type(struct direntry, d);
++	kfree_data(buf, size);
++	if (error == 0 && full && n == 0) {
++		error = EINVAL;         /* not room for one */
++	}
++	uio_setoffset(uio, (off_t)off);
++	if (ap->a_eofflag) {
++		*ap->a_eofflag = eof;
++	}
++	if (ap->a_numdirent) {
++		*ap->a_numdirent = n;
++	}
++	return error;
++}
++
++#pragma mark attributes
++
++static int
++p9_vnop_getattr(struct vnop_getattr_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct vnode_attr *vap = ap->a_vap;
++	struct p9_attr a;
++	int error = p9_attributes(vp, &a);
++
++	if (error) {
++		return error;
++	}
++	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
++	VATTR_RETURN(vap, va_mode, (mode_t)(a.mode & ALLPERMS));
++	VATTR_RETURN(vap, va_nlink, a.nlink);
++	VATTR_RETURN(vap, va_uid, a.uid);
++	VATTR_RETURN(vap, va_gid, a.gid);
++	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
++	VATTR_RETURN(vap, va_fileid, a.qid.path);
++	VATTR_RETURN(vap, va_linkid, a.qid.path);
++	VATTR_RETURN(vap, va_data_size, a.size);
++	VATTR_RETURN(vap, va_total_size, a.size);
++	VATTR_RETURN(vap, va_data_alloc, a.blocks * 512);
++	VATTR_RETURN(vap, va_total_alloc, a.blocks * 512);
++	VATTR_RETURN(vap, va_iosize, (uint32_t)vfs_statfs(vnode_mount(vp))->f_iosize);
++	VATTR_RETURN(vap, va_access_time, a.atime);
++	VATTR_RETURN(vap, va_modify_time, a.mtime);
++	VATTR_RETURN(vap, va_change_time, a.ctime);
++	VATTR_RETURN(vap, va_flags, 0);
++	VATTR_RETURN(vap, va_rdev, 0);
++	VATTR_RETURN(vap, va_gen, 0);
++	VATTR_RETURN(vap, va_filerev, a.qid.version);
++	if (VATTR_IS_ACTIVE(vap, va_parentid)) {
++		vnode_t parent = vnode_getparent(vp);
++
++		if (parent != NULLVP) {
++			if (vnode_mount(parent) == vnode_mount(vp)) {
++				VATTR_RETURN(vap, va_parentid, VTOP9(parent)->n_path);
++			}
++			vnode_put(parent);
++		}
++	}
++	return 0;
++}
++
++static int
++p9_vnop_setattr(struct vnop_setattr_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct vnode_attr *vap = ap->a_vap;
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++	struct p9_attr a = { .mode = 0 };
++	uint32_t valid = 0;
++	int error = 0;
++
++	if (VATTR_IS_ACTIVE(vap, va_data_size)) {
++		if (np->n_type != VREG) {
++			return np->n_type == VDIR ? EISDIR : EINVAL;
++		}
++		if (vap->va_data_size > INT64_MAX) {
++			return EFBIG;
++		}
++		a.size = vap->va_data_size;
++		lck_mtx_lock(&np->n_size_lock);
++		off_t before = ubc_getsize(vp);
++		error = p9_push(vp, 0);
++		if (error == 0) {
++			if ((off_t)a.size < before) {
++				/* first, or pages past the cut would be written after it */
++				(void)ubc_setsize(vp, (off_t)a.size);
++			}
++			lck_mtx_lock(&pm->pm_lock);
++			error = p9_setattr(pm, np->n_open[P9_WRITE] != P9_NOFID ? np->n_open[P9_WRITE] : np->n_fid,
++			    P9_SETATTR_SIZE, &a);
++			lck_mtx_unlock(&pm->pm_lock);
++		}
++		(void)ubc_setsize(vp, error ? before : (off_t)a.size);
++		lck_mtx_unlock(&np->n_size_lock);
++		if (error) {
++			return error;
++		}
++		VATTR_SET_SUPPORTED(vap, va_data_size);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_mode)) {
++		a.mode = vap->va_mode & ALLPERMS;
++		valid |= P9_SETATTR_MODE;
++		VATTR_SET_SUPPORTED(vap, va_mode);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_uid)) {
++		a.uid = vap->va_uid;
++		valid |= P9_SETATTR_UID;
++		VATTR_SET_SUPPORTED(vap, va_uid);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_gid)) {
++		a.gid = vap->va_gid;
++		valid |= P9_SETATTR_GID;
++		VATTR_SET_SUPPORTED(vap, va_gid);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
++		a.atime = vap->va_access_time;
++		valid |= P9_SETATTR_ATIME | P9_SETATTR_ATIME_SET;
++		VATTR_SET_SUPPORTED(vap, va_access_time);
++	}
++	if (VATTR_IS_ACTIVE(vap, va_modify_time)) {
++		a.mtime = vap->va_modify_time;
++		valid |= P9_SETATTR_MTIME | P9_SETATTR_MTIME_SET;
++		VATTR_SET_SUPPORTED(vap, va_modify_time);
++	}
++	if (valid) {
++		/* pages written after this would change the time again */
++		(void)p9_push(vp, 0);
++		lck_mtx_lock(&pm->pm_lock);
++		error = p9_setattr(pm, np->n_fid, valid, &a);
++		lck_mtx_unlock(&pm->pm_lock);
++	}
++	return error;
++}
++
++#pragma mark data
++
++static int
++p9_vnop_open(struct vnop_open_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++	struct p9_attr a;
++	bool writing = ap->a_mode & FWRITE;
++	int error;
++
++	if (np->n_type != VREG && np->n_type != VDIR) {
++		return 0;
++	}
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_need_open(pm, np, (ap->a_mode & FREAD) || !writing, writing);
++	lck_mtx_unlock(&pm->pm_lock);
++	return error || np->n_type == VDIR ? error : p9_attributes(vp, &a);
++}
++
++static int
++p9_vnop_mmap(struct vnop_mmap_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_vp);
++	struct p9_attr a;
++	int error;
++
++	/* its pages are read when they are used, when its name may be gone */
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_need_open(pm, VTOP9(ap->a_vp), true, false);
++	lck_mtx_unlock(&pm->pm_lock);
++	return error ? error : p9_attributes(ap->a_vp, &a);
++}
++
++static int
++p9_vnop_mnomap(struct vnop_mnomap_args *ap)
++{
++	return p9_push(ap->a_vp, 0);
++}
++
++static int
++p9_vnop_inactive(struct vnop_inactive_args *ap)
++{
++	struct p9_mount *pm = VTOP9M(ap->a_vp);
++	struct p9_node *np = VTOP9(ap->a_vp);
++
++	if (np == NULL) {
++		return 0;
++	}
++	(void)p9_push(ap->a_vp, 0);
++	lck_mtx_lock(&pm->pm_lock);
++	/* who opens it again meanwhile has a reference before it has pm_lock */
++	if (ap->a_vp->v_usecount == 0 && ap->a_vp->v_iocount <= 1) {
++		p9_close(pm, np);
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	return 0;
++}
++
++static int
++p9_vnop_reclaim(struct vnop_reclaim_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++
++	if (np) {
++		lck_mtx_lock(&pm->pm_lock);
++		p9_unhash(np);
++		p9_close(pm, np);
++		(void)p9_clunk(pm, np->n_fid);
++		wakeup(pm->pm_nodes);
++		lck_mtx_unlock(&pm->pm_lock);
++	}
++	vnode_clearfsnode(vp);
++	vnode_removefsref(vp);
++	if (np) {
++		p9_node_free(np);
++	}
++	return 0;
++}
++
++static int
++p9_vnop_read(struct vnop_read_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++	uio_t uio = ap->a_uio;
++	size_t size = MIN((size_t)uio_resid(uio), p9_iomax(pm));
++	uint8_t *buf;
++	int error;
++
++	if (np->n_type != VREG) {
++		return np->n_type == VDIR ? EISDIR : EINVAL;
++	}
++	if (uio_offset(uio) < 0) {
++		return EINVAL;
++	}
++	if (size == 0) {
++		return 0;
++	}
++	error = p9_push(vp, 0);
++	if (error) {
++		return error;
++	}
++	buf = kalloc_data(size, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	while (error == 0 && uio_resid(uio) > 0) {
++		struct iovec iov = { .iov_base = buf, .iov_len = MIN((size_t)uio_resid(uio), size) };
++		struct p9_data in = { .iov = &iov, .count = 1, .len = iov.iov_len };
++		size_t got = 0;
++
++		lck_mtx_lock(&pm->pm_lock);
++		error = p9_need_open(pm, np, true, false);
++		if (error == 0) {
++			error = p9_transfer(pm, np->n_open[P9_READ], P9_TREAD, (uint64_t)uio_offset(uio), &in, &got);
++		}
++		lck_mtx_unlock(&pm->pm_lock);
++		if (error == 0 && got > 0) {
++			error = uiomove((caddr_t)buf, (int)got, uio);
++		}
++		if (got < in.len) {
++			break;          /* the end */
++		}
++	}
++	kfree_data(buf, size);
++	return error;
++}
++
++static int
++p9_fsync(struct p9_mount *pm, struct p9_node *np)
++{
++	struct p9_msg m;
++	bool written;
++	int error;
++
++	lck_mtx_lock(&pm->pm_lock);
++	written = np->n_open[P9_WRITE] != P9_NOFID;
++	/* any fid does: it is the file that is written, also what others wrote */
++	error = p9_need_open(pm, np, !written, false);
++	if (error == 0) {
++		m = p9_request(pm);
++		p9_put32(&m, np->n_open[written ? P9_WRITE : P9_READ]);
++		p9_put32(&m, 0);        /* the attributes too */
++		error = p9_simple(pm, P9_TFSYNC, &m, 0);
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	return error;
++}
++
++static int
++p9_vnop_write(struct vnop_write_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	struct p9_mount *pm = VTOP9M(vp);
++	struct p9_node *np = VTOP9(vp);
++	uio_t uio = ap->a_uio;
++	size_t size = MIN((size_t)uio_resid(uio), p9_iomax(pm));
++	uint8_t *buf;
++	off_t off;
++	int error = 0;
++
++	if (np->n_type != VREG) {
++		return np->n_type == VDIR ? EISDIR : EINVAL;
++	}
++	if (uio_offset(uio) < 0) {
++		return EINVAL;
++	}
++	if (size == 0) {
++		return 0;
++	}
++	buf = kalloc_data(size, Z_WAITOK);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	lck_mtx_lock(&np->n_size_lock);
++	if (ap->a_ioflag & IO_APPEND) {
++		struct p9_attr a;
++
++		lck_mtx_lock(&pm->pm_lock);
++		error = p9_getattr(pm, p9_any_fid(np), &a);
++		lck_mtx_unlock(&pm->pm_lock);
++		if (error == 0) {
++			uio_setoffset(uio, (off_t)a.size);
++		}
++	}
++	off = uio_offset(uio);
++	while (error == 0 && uio_resid(uio) > 0) {
++		struct iovec iov = { .iov_base = buf, .iov_len = MIN((size_t)uio_resid(uio), size) };
++		size_t len = iov.iov_len, done = 0;
++
++		error = uiomove((caddr_t)buf, (int)len, uio);
++		if (error) {
++			break;
++		}
++		while (error == 0 && done < len) {
++			struct p9_data out;
++			size_t n = 0;
++
++			iov = (struct iovec){ .iov_base = buf + done, .iov_len = len - done };
++			out = (struct p9_data){ .iov = &iov, .count = 1, .len = iov.iov_len };
++			lck_mtx_lock(&pm->pm_lock);
++			error = p9_need_open(pm, np, false, true);
++			if (error == 0) {
++				error = p9_transfer(pm, np->n_open[P9_WRITE], P9_TWRITE, (uint64_t)off, &out, &n);
++			}
++			lck_mtx_unlock(&pm->pm_lock);
++			if (error == 0 && n == 0) {
++				error = EIO;
++			}
++			if (error) {
++				break;
++			}
++			if (off + (off_t)n > ubc_getsize(vp)) {
++				(void)ubc_setsize(vp, off + (off_t)n);
++			}
++			p9_update_pages(vp, off, buf + done, n);
++			done += n;
++			off += (off_t)n;
++		}
++		if (error) {
++			/* the bytes taken from the caller and not written */
++			uio_setresid(uio, uio_resid(uio) + (user_ssize_t)(len - done));
++			uio_setoffset(uio, off);
++		}
++	}
++	lck_mtx_unlock(&np->n_size_lock);
++	kfree_data(buf, size);
++	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
++		error = p9_fsync(pm, np);
++	}
++	return error;
++}
++
++static int
++p9_vnop_fsync(struct vnop_fsync_args *ap)
++{
++	int error = p9_push(ap->a_vp, 0);
++
++	if (error == 0 && ap->a_waitfor == MNT_WAIT && vnode_isreg(ap->a_vp)) {
++		error = p9_fsync(VTOP9M(ap->a_vp), VTOP9(ap->a_vp));
++	}
++	return error;
++}
++
++/*
++ * Read or write pages of a UPL, which the kernel reaches at their physical
++ * address (kernel VA is physical memory on wasm).  *donep is how much of size
++ * was before the end of the file.
++ */
++static int
++p9_pages(struct p9_mount *pm, struct p9_node *np, enum p9_type type, upl_t upl, upl_offset_t pl_off,
++    off_t off, size_t size, size_t *donep)
++{
++	upl_page_info_t *pl = ubc_upl_pageinfo(upl);
++	bool writing = type == P9_TWRITE;
++	size_t max = p9_iomax(pm);
++	int error;
++
++	*donep = 0;
++	lck_mtx_lock(&pm->pm_lock);
++	error = p9_need_open(pm, np, !writing, writing);
++	while (error == 0 && *donep < size) {
++		struct iovec iov[P9_MAXPAGES];
++		struct p9_data data = { .iov = iov, .len = MIN(size - *donep, max) };
++		size_t n = 0;
++
++		for (size_t o = 0; o < data.len; o += PAGE_SIZE) {
++			int index = (int)((pl_off + *donep + o) / PAGE_SIZE);
++
++			iov[data.count++] = (struct iovec){
++				.iov_base = (void *)(uintptr_t)ptoa_64(upl_phys_page(pl, index)),
++				.iov_len = MIN(data.len - o, PAGE_SIZE),
++			};
++		}
++		error = p9_transfer(pm, np->n_open[writing ? P9_WRITE : P9_READ], type,
++		    (uint64_t)off + *donep, &data, &n);
++		*donep += n;
++		if (error == 0 && n < data.len) {
++			error = writing ? EIO : 0;
++			break;
++		}
++	}
++	lck_mtx_unlock(&pm->pm_lock);
++	return error;
++}
++
++static int
++p9_vnop_pagein(struct vnop_pagein_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	upl_t upl = ap->a_pl;
++	upl_offset_t pl_off = ap->a_pl_offset;
++	off_t end = ubc_getsize(vp);
++	size_t size = 0, done = 0;      /* size: of the pages the file has */
++	int error;
++
++	if (upl == NULL) {
++		return EINVAL;
++	}
++	if (VTOP9(vp) == NULL || !vnode_isreg(vp) || ap->a_f_offset < 0 || ap->a_f_offset >= end ||
++	    (pl_off & PAGE_MASK)) {
++		error = EINVAL;
++	} else {
++		size_t len = (size_t)MIN((off_t)ap->a_size, end - ap->a_f_offset);
++
++		size = round_page(len);
++		error = p9_pages(VTOP9M(vp), VTOP9(vp), P9_TREAD, upl, pl_off, ap->a_f_offset, len, &done);
++	}
++	if (error) {
++		size = 0;
++	} else {
++		/* zeros past the end */
++		upl_page_info_t *pl = ubc_upl_pageinfo(upl);
++
++		while (done < size) {
++			size_t in_page = done & PAGE_MASK;
++			int index = (int)((pl_off + done) / PAGE_SIZE);
++
++			bzero((uint8_t *)(uintptr_t)ptoa_64(upl_phys_page(pl, index)) + in_page, PAGE_SIZE - in_page);
++			done += PAGE_SIZE - in_page;
++		}
++	}
++	if (!(ap->a_flags & UPL_NOCOMMIT)) {
++		/* first the pages that are none: with the last range the UPL goes */
++		if (size < ap->a_size) {
++			ubc_upl_abort_range(upl, pl_off + (upl_offset_t)size, (upl_size_t)(ap->a_size - size),
++			    UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
++		}
++		if (size > 0) {
++			ubc_upl_commit_range(upl, pl_off, (upl_size_t)size,
++			    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++		}
++	}
++	/* vnode_pagein aborts the pages itself after these two */
++	return error == EPERM || error == EAGAIN ? EIO : error;
++}
++
++static int
++p9_vnop_pageout(struct vnop_pageout_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	upl_t upl = ap->a_pl;
++	upl_offset_t pl_off = ap->a_pl_offset;
++	size_t size = ap->a_size, done;
++	off_t end = ubc_getsize(vp);
++	int error = 0;
++
++	if (upl == NULL) {
++		return EINVAL;
++	}
++	if (VTOP9(vp) == NULL || !vnode_isreg(vp) || ap->a_f_offset < 0 || (pl_off & PAGE_MASK)) {
++		error = EINVAL;
++	} else if (vfs_isrdonly(vnode_mount(vp))) {
++		error = EROFS;
++	} else if (ap->a_f_offset < end) {
++		error = p9_pages(VTOP9M(vp), VTOP9(vp), P9_TWRITE, upl, pl_off, ap->a_f_offset,
++		    (size_t)MIN((off_t)size, end - ap->a_f_offset), &done);
++	}
++	if (!(ap->a_flags & UPL_NOCOMMIT)) {
++		if (error) {
++			ubc_upl_abort_range(upl, pl_off, (upl_size_t)size, UPL_ABORT_FREE_ON_EMPTY);
++		} else {
++			/* not clean, if a program changed them meanwhile */
++			ubc_upl_commit_range(upl, pl_off, (upl_size_t)size, UPL_COMMIT_FREE_ON_EMPTY);
++		}
++	}
++	return error;
++}
++
++#pragma mark small operations
++
++static int
++p9_vnop_nop(__unused void *ap)
++{
++	return 0;
++}
++
++static int
++p9_vnop_ioctl(struct vnop_ioctl_args *ap)
++{
++	switch (ap->a_command) {
++	case F_FULLFSYNC:
++	case F_BARRIERFSYNC:
++		return VNOP_FSYNC(ap->a_vp, MNT_WAIT, ap->a_context);
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++p9_vnop_select(__unused struct vnop_select_args *ap)
++{
++	return 1;
++}
++
++static int
++p9_vnop_pathconf(struct vnop_pathconf_args *ap)
++{
++	switch (ap->a_name) {
++	case _PC_LINK_MAX:
++		*ap->a_retval = 32767;
++		return 0;
++	case _PC_NAME_MAX:
++		*ap->a_retval = P9_MAXNAME;
++		return 0;
++	case _PC_PATH_MAX:
++		*ap->a_retval = PATH_MAX;
++		return 0;
++	case _PC_PIPE_BUF:
++		*ap->a_retval = PIPE_BUF;
++		return 0;
++	case _PC_CHOWN_RESTRICTED:
++	case _PC_NO_TRUNC:
++		*ap->a_retval = 200112;
++		return 0;
++	case _PC_CASE_SENSITIVE:
++	case _PC_CASE_PRESERVING:
++		*ap->a_retval = 1;
++		return 0;
++	case _PC_FILESIZEBITS:
++		*ap->a_retval = 64;
++		return 0;
++	default:
++		return EINVAL;
++	}
++}
++
++/*
++ * No extended attributes.  Not ENOTSUP, for which the VFS would keep them in
++ * files of its own, named ._NAME, among those of the server.
++ */
++static int
++p9_vnop_no_xattr(__unused void *ap)
++{
++	return ENOATTR;
++}
++
++static int
++p9_vnop_setxattr(__unused struct vnop_setxattr_args *ap)
++{
++	return EPERM;
++}
++
++static int
++p9_vnop_listxattr(struct vnop_listxattr_args *ap)
++{
++	if (ap->a_size) {
++		*ap->a_size = 0;
++	}
++	return 0;
++}
++
++static int
++p9_vnop_blktooff(struct vnop_blktooff_args *ap)
++{
++	*ap->a_offset = (off_t)ap->a_lblkno * PAGE_SIZE;
++	return 0;
++}
++
++static int
++p9_vnop_offtoblk(struct vnop_offtoblk_args *ap)
++{
++	*ap->a_lblkno = (daddr64_t)(ap->a_offset / PAGE_SIZE);
++	return 0;
++}
++
++static const struct vnodeopv_entry_desc p9_vnodeop_entries[] = {
++	{ &vnop_default_desc, (VOPFUNC)vn_default_error },
++	{ &vnop_lookup_desc, (VOPFUNC)p9_vnop_lookup },
++	{ &vnop_create_desc, (VOPFUNC)p9_vnop_create },
++	{ &vnop_open_desc, (VOPFUNC)p9_vnop_open },
++	{ &vnop_close_desc, (VOPFUNC)p9_vnop_nop },
++	{ &vnop_access_desc, (VOPFUNC)p9_vnop_nop },
++	{ &vnop_getattr_desc, (VOPFUNC)p9_vnop_getattr },
++	{ &vnop_setattr_desc, (VOPFUNC)p9_vnop_setattr },
++	{ &vnop_read_desc, (VOPFUNC)p9_vnop_read },
++	{ &vnop_write_desc, (VOPFUNC)p9_vnop_write },
++	{ &vnop_ioctl_desc, (VOPFUNC)p9_vnop_ioctl },
++	{ &vnop_select_desc, (VOPFUNC)p9_vnop_select },
++	{ &vnop_revoke_desc, (VOPFUNC)nop_revoke },
++	{ &vnop_mmap_desc, (VOPFUNC)p9_vnop_mmap },
++	{ &vnop_mnomap_desc, (VOPFUNC)p9_vnop_mnomap },
++	{ &vnop_fsync_desc, (VOPFUNC)p9_vnop_fsync },
++	{ &vnop_remove_desc, (VOPFUNC)p9_vnop_remove },
++	{ &vnop_link_desc, (VOPFUNC)p9_vnop_link },
++	{ &vnop_rename_desc, (VOPFUNC)p9_vnop_rename },
++	{ &vnop_mkdir_desc, (VOPFUNC)p9_vnop_mkdir },
++	{ &vnop_rmdir_desc, (VOPFUNC)p9_vnop_rmdir },
++	{ &vnop_symlink_desc, (VOPFUNC)p9_vnop_symlink },
++	{ &vnop_readdir_desc, (VOPFUNC)p9_vnop_readdir },
++	{ &vnop_readlink_desc, (VOPFUNC)p9_vnop_readlink },
++	{ &vnop_inactive_desc, (VOPFUNC)p9_vnop_inactive },
++	{ &vnop_reclaim_desc, (VOPFUNC)p9_vnop_reclaim },
++	{ &vnop_pathconf_desc, (VOPFUNC)p9_vnop_pathconf },
++	{ &vnop_advlock_desc, (VOPFUNC)err_advlock },
++	{ &vnop_pagein_desc, (VOPFUNC)p9_vnop_pagein },
++	{ &vnop_pageout_desc, (VOPFUNC)p9_vnop_pageout },
++	{ &vnop_blktooff_desc, (VOPFUNC)p9_vnop_blktooff },
++	{ &vnop_offtoblk_desc, (VOPFUNC)p9_vnop_offtoblk },
++	{ &vnop_getxattr_desc, (VOPFUNC)p9_vnop_no_xattr },
++	{ &vnop_setxattr_desc, (VOPFUNC)p9_vnop_setxattr },
++	{ &vnop_removexattr_desc, (VOPFUNC)p9_vnop_no_xattr },
++	{ &vnop_listxattr_desc, (VOPFUNC)p9_vnop_listxattr },
++	{ (struct vnodeop_desc *)NULL, (VOPFUNC)NULL }
++};
++
++static struct vnodeopv_desc p9_vnodeop_opv_desc = {
++	&p9_vnodeop_p, (struct vnodeopv_entry_desc *)p9_vnodeop_entries
++};
++
++#pragma mark vfs operations
++
++/* Agree with the server on the size of messages, and attach to name. */
++static int
++p9_attach(struct p9_mount *pm, const char *name)
++{
++	struct p9_msg m = p9_request(pm);
++	int error;
++
++	p9_put32(&m, P9_MSIZE);
++	p9_put_string(&m, P9_VERSION, strlen(P9_VERSION));
++	error = p9_simple(pm, P9_TVERSION, &m, 4 + 2 + strlen(P9_VERSION));
++	if (error) {
++		return error;
++	}
++	pm->pm_msize = p9_get32(&m);
++	if (pm->pm_msize < P9_MINMSIZE || pm->pm_msize > P9_MSIZE ||
++	    p9_get16(&m) != strlen(P9_VERSION) || memcmp(m.at, P9_VERSION, strlen(P9_VERSION)) != 0) {
++		return EPROTONOSUPPORT;
++	}
++	m = p9_request(pm);
++	p9_put32(&m, P9_ROOTFID);
++	p9_put32(&m, P9_NOFID);         /* no authentication */
++	p9_put_string(&m, "", 0);       /* the user's name, */
++	p9_put_string(&m, name, strlen(name));
++	p9_put32(&m, P9_NONUNAME);      /* or number */
++	error = p9_simple(pm, P9_TATTACH, &m, P9_QID);
++	if (error) {
++		return error;
++	}
++	pm->pm_root = p9_get_qid(&m);
++	return p9_vtype(&pm->pm_root) == VDIR ? 0 : ENOTDIR;
++}
++
++static void
++p9_mount_free(struct p9_mount *pm)
++{
++	if (pm->pm_socket) {
++		(void)sock_shutdown(pm->pm_socket, SHUT_RDWR);
++		sock_release(pm->pm_socket);
++	}
++	hashdestroy(pm->pm_nodes, M_TEMP, pm->pm_nodemask);
++	bitmap_free(pm->pm_free, P9_MAXFIDS);
++	lck_mtx_destroy(&pm->pm_lock, &p9_lck_grp);
++	kfree_type(struct p9_mount, pm);
++}
++
++/* Take the socket of a descriptor of the caller for pm. */
++static int
++p9_take_socket(struct p9_mount *pm, int fd)
++{
++	socket_t so;
++	int off = 0;
++	int error = file_socket(fd, &so);
++
++	if (error) {
++		return error;
++	}
++	if (so->so_type != SOCK_STREAM) {
++		error = EPROTOTYPE;
++	} else if (!sock_isconnected(so)) {
++		error = ENOTCONN;
++	} else {
++		sock_retain(so);
++		pm->pm_socket = so;
++	}
++	(void)file_drop(fd);
++	if (error) {
++		return error;
++	}
++	/* a reply that a signal cut short would leave the connection of no use */
++	socket_lock(so, 0);
++	so->so_rcv.sb_flags |= SB_NOINTR;
++	so->so_snd.sb_flags |= SB_NOINTR;
++	socket_unlock(so, 0);
++	return sock_ioctl(so, FIONBIO, &off);
++}
++
++static int
++p9_vfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_context_t ctx)
++{
++	struct p9fs_args args;
++	struct p9_mount *pm;
++	int error;
++
++	if (vfs_isupdate(mp)) {
++		return 0;
++	}
++	error = copyin(data, &args, sizeof(args));
++	if (error) {
++		return error;
++	}
++	if (args.version != P9FS_ARGS_VERSION || strnlen(args.name, sizeof(args.name)) == sizeof(args.name)) {
++		return EINVAL;
++	}
++	pm = kalloc_type(struct p9_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	lck_mtx_init(&pm->pm_lock, &p9_lck_grp, LCK_ATTR_NULL);
++	pm->pm_nodes = hashinit(1024, M_TEMP, &pm->pm_nodemask);
++	pm->pm_free = bitmap_alloc(P9_MAXFIDS);
++	bitmap_full(pm->pm_free, P9_MAXFIDS);
++	bitmap_clear(pm->pm_free, P9_ROOTFID);
++	error = p9_take_socket(pm, args.socket);
++	if (error == 0) {
++		lck_mtx_lock(&pm->pm_lock);
++		error = p9_attach(pm, args.name);
++		lck_mtx_unlock(&pm->pm_lock);
++	}
++	if (error) {
++		p9_mount_free(pm);
++		return error;
++	}
++	vfs_setfsprivate(mp, pm);
++	vfs_getnewfsid(mp);
++	vfs_setlocklocal(mp);
++	(void)strlcpy(vfs_statfs(mp)->f_mntfromname, args.name, MAXPATHLEN);
++	return 0;
++}
++
++static int
++p9_vfs_start(__unused mount_t mp, __unused int flags, __unused vfs_context_t ctx)
++{
++	return 0;
++}
++
++static int
++p9_vfs_unmount(mount_t mp, int mntflags, __unused vfs_context_t ctx)
++{
++	struct p9_mount *pm = MPTOP9(mp);
++	int error = vflush(mp, NULLVP, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
++
++	if (error) {
++		return error;
++	}
++	vfs_setfsprivate(mp, NULL);
++	p9_mount_free(pm);
++	return 0;
++}
++
++static int
++p9_vfs_root(mount_t mp, vnode_t *vpp, __unused vfs_context_t ctx)
++{
++	return p9_vnode_get(mp, &MPTOP9(mp)->pm_root, P9_ROOTFID, P9_NOFID, NULLVP, NULL, vpp);
++}
++
++static int
++p9_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
++{
++	struct p9_mount *pm = MPTOP9(mp);
++	uint64_t blocks, bfree, bavail, files, ffree;
++	uint32_t bsize;
++	struct p9_msg m;
++	int error;
++
++	lck_mtx_lock(&pm->pm_lock);
++	m = p9_request(pm);
++	p9_put32(&m, P9_ROOTFID);
++	error = p9_simple(pm, P9_TSTATFS, &m, 60);
++	(void)p9_get32(&m);             /* type */
++	bsize = p9_get32(&m);
++	blocks = p9_get64(&m);
++	bfree = p9_get64(&m);
++	bavail = p9_get64(&m);
++	files = p9_get64(&m);
++	ffree = p9_get64(&m);
++	lck_mtx_unlock(&pm->pm_lock);
++	if (error) {
++		return error;
++	}
++	VFSATTR_RETURN(fsap, f_bsize, bsize);
++	/* the largest power of two one request moves */
++	VFSATTR_RETURN(fsap, f_iosize, (size_t)1 << (flsll((long long)p9_iomax(pm)) - 1));
++	VFSATTR_RETURN(fsap, f_blocks, blocks);
++	VFSATTR_RETURN(fsap, f_bfree, bfree);
++	VFSATTR_RETURN(fsap, f_bavail, bavail);
++	VFSATTR_RETURN(fsap, f_bused, blocks - bfree);
++	VFSATTR_RETURN(fsap, f_files, files);
++	VFSATTR_RETURN(fsap, f_ffree, ffree);
++	VFSATTR_RETURN(fsap, f_fssubtype, 0);
++	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
++		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
++
++		bzero(cap, sizeof(*cap));
++		cap->capabilities[VOL_CAPABILITIES_FORMAT] =
++		    VOL_CAP_FMT_SYMBOLICLINKS | VOL_CAP_FMT_HARDLINKS |
++		    VOL_CAP_FMT_CASE_SENSITIVE | VOL_CAP_FMT_CASE_PRESERVING |
++		    VOL_CAP_FMT_2TB_FILESIZE;
++		cap->valid[VOL_CAPABILITIES_FORMAT] = cap->capabilities[VOL_CAPABILITIES_FORMAT] |
++		    VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_JOURNAL | VOL_CAP_FMT_HIDDEN_FILES;
++		cap->capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK;
++		cap->valid[VOL_CAPABILITIES_INTERFACES] = cap->capabilities[VOL_CAPABILITIES_INTERFACES] |
++		    VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_CLONE | VOL_CAP_INT_RENAME_SWAP |
++		    VOL_CAP_INT_RENAME_EXCL;
++		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
++	}
++	return 0;
++}
++
++static int
++p9_push_one(vnode_t vp, __unused void *arg)
++{
++	(void)p9_push(vp, 0);
++	return VNODE_RETURNED;
++}
++
++static int
++p9_vfs_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
++{
++	return vnode_iterate(mp, 0, p9_push_one, NULL);
++}
++
++static int
++p9_vfs_init(__unused struct vfsconf *vfsp)
++{
++	return 0;
++}
++
++static struct vfsops p9_vfsops = {
++	.vfs_mount = p9_vfs_mount,
++	.vfs_start = p9_vfs_start,
++	.vfs_unmount = p9_vfs_unmount,
++	.vfs_root = p9_vfs_root,
++	.vfs_getattr = p9_vfs_getattr,
++	.vfs_sync = p9_vfs_sync,
++	.vfs_init = p9_vfs_init,
++};
++
++int p9fs_init(void);
++/* Register the file system type. */
++int
++p9fs_init(void)
++{
++	static struct vnodeopv_desc *descs[] = { &p9_vnodeop_opv_desc, NULL };
++	static vfstable_t table;
++	struct vfs_fsentry vfe;
++
++	bzero(&vfe, sizeof(vfe));
++	vfe.vfe_vfsops = &p9_vfsops;
++	vfe.vfe_vopcnt = 1;
++	vfe.vfe_opvdescs = descs;
++	strlcpy(vfe.vfe_fsname, P9FS_NAME, sizeof(vfe.vfe_fsname));
++	vfe.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM |
++	    VFS_TBL64BITREADY | VFS_TBLNATIVEXATTR | VFS_TBLREADDIR_EXTENDED;
++	return vfs_fsadd(&vfe, &table);
++}
+diff --git a/bsd/miscfs/p9fs/p9fs.h b/bsd/miscfs/p9fs/p9fs.h
+new file mode 100644
+index 0000000..d4974e7
+--- /dev/null
++++ b/bsd/miscfs/p9fs/p9fs.h
+@@ -0,0 +1,28 @@
++/*
++ * Copyright (c) 2026 goccy
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * What mount(2) takes for the file system type "9p".
++ */
++#ifndef _MISCFS_P9FS_H_
++#define _MISCFS_P9FS_H_
++
++#include <stdint.h>
++
++#define P9FS_NAME               "9p"
++#define P9FS_ARGS_VERSION       1
++
++/* The same for programs of 32 and of 64 bits. */
++struct p9fs_args {
++	uint32_t version;               /* P9FS_ARGS_VERSION */
++	/*
++	 * A connected stream socket with a server of 9P2000.L at its other end.
++	 * The mount has it for itself from now on; the caller closes its own
++	 * descriptor.
++	 */
++	int32_t  socket;
++	/* What to attach to (the aname of Tattach), ended by a NUL. */
++	char     name[256];
++};
++
++#endif /* _MISCFS_P9FS_H_ */

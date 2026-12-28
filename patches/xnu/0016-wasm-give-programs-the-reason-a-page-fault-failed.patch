@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:57:34 +0900
+Subject: [PATCH] wasm: give programs the reason a page fault failed
+
+Every reason but a protection became an invalid address, and SIGSEGV. As on
+arm64, a page that cannot be read, or is past the end of its file, is now
+SIGBUS.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/wasm/trap.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/osfmk/wasm/trap.c b/osfmk/wasm/trap.c
+index b0da779..b603f60 100644
+--- a/osfmk/wasm/trap.c
++++ b/osfmk/wasm/trap.c
+@@ -199,9 +199,7 @@ user_fault(thread_t thread, arm_saved_state_t *state, const struct guest_event *
+ 	if (kr == KERN_SUCCESS || kr == KERN_ABORTED) {
+ 		return;
+ 	}
+-	user_exception(state, EXC_BAD_ACCESS,
+-	    kr == KERN_PROTECTION_FAILURE ? KERN_PROTECTION_FAILURE : KERN_INVALID_ADDRESS,
+-	    va, va, esr);
++	user_exception(state, EXC_BAD_ACCESS, kr, va, va, esr);
+ }
+ 
+ /*

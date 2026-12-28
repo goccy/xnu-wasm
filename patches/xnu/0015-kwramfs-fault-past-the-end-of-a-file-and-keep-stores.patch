@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:52:27 +0900
+Subject: [PATCH] kwramfs: fault past the end of a file, and keep stores made
+ during a pageout
+
+Pages past the end of a mapped file were given as zeros, and what was
+stored in them was lost; now they are none, and give SIGBUS. A page that a
+program changed while it was written back stays dirty.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/miscfs/kwramfs/kwramfs.c | 24 +++++++++++++++++-------
+ 1 file changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/miscfs/kwramfs/kwramfs.c b/bsd/miscfs/kwramfs/kwramfs.c
+index ee3a47a..5f27f9c 100644
+--- a/bsd/miscfs/kwramfs/kwramfs.c
++++ b/bsd/miscfs/kwramfs/kwramfs.c
+@@ -1186,7 +1186,7 @@ kwr_vnop_pagein(struct vnop_pagein_args *ap)
+ 	upl_t upl = ap->a_pl;
+ 	upl_offset_t pl_off = ap->a_pl_offset;
+ 	off_t f_off = ap->a_f_offset;
+-	size_t size = ap->a_size, done;
++	size_t size = ap->a_size, pages = 0, done;       /* pages: of those the file has */
+ 	int flags = ap->a_flags;
+ 
+ 	if (upl == NULL) {
+@@ -1199,7 +1199,10 @@ kwr_vnop_pagein(struct vnop_pagein_args *ap)
+ 		return EINVAL;
+ 	}
+ 	lck_rw_lock_shared(&np->n_rwlock);
+-	for (done = 0; done < size; done += PAGE_SIZE) {
++	if (f_off < np->n_size) {
++		pages = (size_t)MIN((off_t)size, round_page_64(np->n_size) - f_off);
++	}
++	for (done = 0; done < pages; done += PAGE_SIZE) {
+ 		uint8_t *page = kwr_upl_page(upl, (int)((pl_off + done) / PAGE_SIZE));
+ 		off_t o = f_off + (off_t)done;
+ 		size_t n = 0;
+@@ -1214,10 +1217,17 @@ kwr_vnop_pagein(struct vnop_pagein_args *ap)
+ 	}
+ 	lck_rw_unlock_shared(&np->n_rwlock);
+ 	if (!(flags & UPL_NOCOMMIT)) {
+-		ubc_upl_commit_range(upl, pl_off, (upl_size_t)size,
+-		    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++		/* first the pages that are none: with the last range the UPL goes */
++		if (pages < size) {
++			ubc_upl_abort_range(upl, pl_off + (upl_offset_t)pages, (upl_size_t)(size - pages),
++			    UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
++		}
++		if (pages > 0) {
++			ubc_upl_commit_range(upl, pl_off, (upl_size_t)pages,
++			    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++		}
+ 	}
+-	return 0;
++	return pages > 0 ? 0 : EINVAL;
+ }
+ 
+ static int
+@@ -1255,8 +1265,8 @@ out:
+ 		if (error) {
+ 			ubc_upl_abort_range(upl, pl_off, (upl_size_t)size, UPL_ABORT_FREE_ON_EMPTY);
+ 		} else {
+-			ubc_upl_commit_range(upl, pl_off, (upl_size_t)size,
+-			    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++			/* not clean, if a program changed them meanwhile */
++			ubc_upl_commit_range(upl, pl_off, (upl_size_t)size, UPL_COMMIT_FREE_ON_EMPTY);
+ 		}
+ 	}
+ 	return error;
