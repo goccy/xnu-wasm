@@ -12,7 +12,7 @@ the kernel run ordinary macOS programs, and turns the kernel into a Go module.
 
 | Directory | Applies to | What |
 | --- | --- | --- |
-| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, and files and FIFOs of the root file system |
+| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, files and FIFOs of the root file system, connections to the host, and a file system for the host's files |
 | `patches/libpthread/` | libpthread-539's kernel half | Threads of 64-bit programs |
 | `patches/corecrypto/` | [Vali0004/corecrypto](https://github.com/Vali0004/corecrypto) | What XNU needs of it, on wasm64 |
 
@@ -23,8 +23,22 @@ corecrypto in the place of Apple's, which may not be redistributed.
 
 The kernel does not hold an emulator for its programs, which are arm64 ones.
 It imports a processor from its host, the module `guest_cpu`:
-`osfmk/wasm/guest_cpu.h` in the patched sources describes the four functions.
+`osfmk/wasm/guest_cpu.h` in the patched sources describes its functions.
 [go-macos](https://github.com/goccy/go-macos) has one in Go.
+
+## Connections to the host, and the host's files
+
+Programs and the host connect to each other with sockets of `AF_VSOCK`: the
+host has address 2, the guest 3. The kernel gives and takes the packets of
+virtio-vsock through the module `host_vsock`, which
+`bsd/dev/wasm/host_vsock.h` describes. A host without them gives anything but
+0 for `start`.
+
+The file system type `9p` has the files of a server that speaks 9P2000.L. A
+program connects a stream socket to the server, such as one of the host's, and
+gives it to `mount(2)` with the arguments of `bsd/miscfs/p9fs/p9fs.h`. The
+server decides about names, owners and permissions. FIFOs, sockets, devices
+and extended attributes are not supported.
 
 ## Building
 

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:34:57 +0900
+Subject: [PATCH] kwramfs: accept F_FULLFSYNC and F_BARRIERFSYNC
+
+They failed with ENOTTY where fsync(2) works. Go's (*os.File).Sync, for one,
+uses F_FULLFSYNC.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/miscfs/kwramfs/kwramfs.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/miscfs/kwramfs/kwramfs.c b/bsd/miscfs/kwramfs/kwramfs.c
+index d562047..ee3a47a 100644
+--- a/bsd/miscfs/kwramfs/kwramfs.c
++++ b/bsd/miscfs/kwramfs/kwramfs.c
+@@ -37,6 +37,7 @@
+ #include <sys/vfs_context.h>
+ #include <sys/queue.h>
+ #include <sys/time.h>
++#include <sys/fcntl.h>
+ #include <sys/ioctl.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+@@ -1277,9 +1278,15 @@ kwr_vnop_open(struct vnop_open_args *ap)
+ }
+ 
+ static int
+-kwr_vnop_ioctl(__unused struct vnop_ioctl_args *ap)
++kwr_vnop_ioctl(struct vnop_ioctl_args *ap)
+ {
+-	return ENOTTY;
++	switch (ap->a_command) {
++	case F_FULLFSYNC:
++	case F_BARRIERFSYNC:
++		return 0;       /* as fsync: memory is all there is */
++	default:
++		return ENOTTY;
++	}
+ }
+ 
+ static int
