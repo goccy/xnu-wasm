@@ -52,9 +52,9 @@ the same, byte for byte, wherever it is built.
 make kernel      # fetch and patch the sources, and build the kernel
 make initrd      # build the root file system: shells and BusyBox
 make smoke       # boot them in Node, up to the first program
-make release     # put the kernel together with its licenses and notices
 make bundle      # translate the kernel into the Go module build/xnuwasm2go
 make link-check  # link a program against the module for every target
+make release     # stage the assets of a release in build/release
 ```
 
 `make bundle` takes about 20 minutes and 12 GB of memory. Everything is
@@ -64,10 +64,23 @@ yourself, and `build/release` or `build/xnuwasm2go` before making them again.
 
 ## Releases
 
-A tag `v*` has CI build the kernel and publish it as `xnu-wasm.tar.gz`, with
-its licenses, the notices of all it was compiled from, and where its source
-code is. The root file system, which holds GPL programs, and the translation
-into Go are not published.
+A tag `v*` has CI (`.github/workflows/release.yml`) build these from source,
+attest them and publish them:
+
+| File | What |
+| --- | --- |
+| `xnu_wasm2go.tar.gz` | The module `github.com/goccy/xnuwasm2go`: the kernel's translation, the root file system (`initrd.cpio`), and their licenses and notices. [xnuwasm2go](https://github.com/goccy/xnuwasm2go) downloads and extracts it. |
+| `xnu_wasm2go.sha256` | The sha256 manifest of the module's files. The release's attestation covers it, and through it each extracted file. |
+| `xnu-wasm.tar.gz` | The kernel, `xnu.wasm`, with its licenses, the notices of all it was compiled from, and where its source code is. |
+
+To verify the module's files, run in the directory they were extracted to:
+
+```sh
+gh attestation verify xnu_wasm2go.sha256 \
+  --repo goccy/xnu-wasm \
+  --signer-workflow goccy/xnu-wasm/.github/workflows/release.yml
+shasum -a 256 -c xnu_wasm2go.sha256
+```
 
 ## License
 
@@ -77,5 +90,5 @@ patch is under the license of what it changes: APSL-2.0 in `patches/xnu` and
 `corecrypto/ccdrbg_nisthmac.c` is PureDarwin's, MPL-2.0 or BSD-2-Clause.
 
 What the build makes is not covered by that. [THIRD-PARTY.md](THIRD-PARTY.md)
-lists what it is made of; read the terms of those parts before you distribute
-what you built.
+lists what it is made of, with the licenses and where the sources are; read the
+terms of those parts before you distribute what you built.
