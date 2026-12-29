@@ -123,11 +123,20 @@ kernel: mig
 ## script takes ncurses from does not give the archive to every machine, so
 ## the same archive is put where the script looks first, from GNU. The script
 ## compares its digest, and asks that site if this has failed.
+## zsh's configure would look at the machine that builds it for the directory
+## of a process's open files and for the default PATH: the zsh_cv_ variables
+## give it macOS's. BusyBox keeps the pointer to a command's variables in a
+## constant it assigns to, which clang reads before the assignment;
+## BB_GLOBAL_CONST is its own way out (include/libbb.h), and every make the
+## script runs takes CONFIG_EXTRA_CFLAGS from MAKEFLAGS.
 initrd: source
 	mkdir -p $(SOURCE)/build/ports/src
 	-test -e $(SOURCE)/build/ports/src/$(NCURSES) || \
 		curl -fsSL --retry 2 -o $(SOURCE)/build/ports/src/$(NCURSES) https://ftp.gnu.org/gnu/ncurses/$(NCURSES)
-	cd $(SOURCE) && python3 scripts/build-userland.py
+	cd $(SOURCE) && \
+		zsh_cv_sys_path_dev_fd=/dev/fd zsh_cv_cs_path=/usr/bin:/bin:/usr/sbin:/sbin \
+		MAKEFLAGS=CONFIG_EXTRA_CFLAGS=-DBB_GLOBAL_CONST= \
+		python3 scripts/build-userland.py
 
 ## smoke: boot the kernel in Node, with the root file system, up to its
 ## first program.

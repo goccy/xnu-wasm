@@ -12,7 +12,7 @@ the kernel run ordinary macOS programs, and turns the kernel into a Go module.
 
 | Directory | Applies to | What |
 | --- | --- | --- |
-| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, files and FIFOs of the root file system, connections to the host, and a file system for the host's files |
+| `patches/xnu/` | XNU 12377.121.6 with xnu-unkernel's port | The processor programs run on, the wall clock, the commpage, the memory behind kernel addresses, files and FIFOs of the root file system, the console's input and output, connections to the host, and a file system for the host's files |
 | `patches/libpthread/` | libpthread-539's kernel half | Threads of 64-bit programs |
 | `patches/corecrypto/` | [Vali0004/corecrypto](https://github.com/Vali0004/corecrypto) | What XNU needs of it, on wasm64 |
 
