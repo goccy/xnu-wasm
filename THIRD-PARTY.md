@@ -49,8 +49,9 @@ on.
 An archive of programs that run on the kernel and are no part of it.
 xnu-unkernel's `scripts/build-userland.py`, at the pinned commit, builds them
 from the archives below, whose digests it names, with the changes in its
-`patches/` and the configuration `patches/busybox/config`. The license texts are
-the archives' own, copied to the module's `licenses/`.
+`patches/`, the configuration `patches/busybox/config`, and the settings
+xnu-wasm's `make initrd` adds. The license texts are the archives' own, copied
+to the module's `licenses/`.
 
 - **BusyBox** 1.36.1, GPL-2.0-only (`busybox.txt`):
   <https://busybox.net/downloads/busybox-1.36.1.tar.bz2>, with
