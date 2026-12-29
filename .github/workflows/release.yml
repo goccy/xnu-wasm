@@ -1,8 +1,12 @@
 name: release
 
-# Builds the kernel of a tag from source, boots it, and publishes it with the
-# licenses and notices of what it is made of. The root file system and the
-# translation into Go are not published.
+# Builds the kernel and the root file system of a tag from source, boots them,
+# translates the kernel into Go, and publishes the kernel and the Go module
+# github.com/goccy/xnuwasm2go, with the licenses and notices of what they are
+# made of, once it has attested them. Nothing comes from an earlier run.
+#
+# Releasing lives only here, never in build.yml, so that pull requests and
+# pushes to main build and verify but never publish.
 
 on:
   push:
@@ -15,26 +19,66 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: write      # create the release
+      id-token: write      # sign the attestation
+      attestations: write  # store it
     steps:
+      - name: Free disk space on the runner
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          preinstalled-runtimes: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # wasm2go compiles the translated code with this Go to take its
+      # assembly, so the Go version is an input of the translation.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
 
       - uses: ./.github/actions/toolchain
 
       - name: Build the kernel
         run: make kernel
 
-      - name: Build the root file system, to boot the kernel with
+      - name: Build the root file system
         run: make initrd
 
       - name: Boot the kernel up to its first program
         run: make smoke
 
-      - name: Put the release together
+      - name: Translate the kernel into Go
+        run: make bundle
+
+      - name: Link a program against the translation for every target
+        run: make link-check
+
+      - name: Stage the release's assets
         run: make release
 
-      - name: Publish it
+      # The module's files are no subjects themselves: its manifest has the
+      # digest of each.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            build/release/xnu-wasm.tar.gz
+            build/release/xnu_wasm2go.tar.gz
+            build/release/xnu_wasm2go.sha256
+
+      - name: Publish them
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" build/release/xnu-wasm.tar.gz --verify-tag --title "$TAG" --notes-file release/README.md
+        run: |
+          gh release create "$TAG" \
+            build/release/xnu-wasm.tar.gz \
+            build/release/xnu_wasm2go.tar.gz \
+            build/release/xnu_wasm2go.sha256 \
+            --verify-tag --title "$TAG" --notes-file release/NOTES.md
