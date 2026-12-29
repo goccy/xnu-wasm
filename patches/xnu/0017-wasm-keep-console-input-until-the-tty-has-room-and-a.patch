@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masaaki Goshima <goccy@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:32:41 +0900
+Subject: [PATCH] wasm: keep console input until the tty has room, and all
+ eight bits
+
+Input that came while the tty's queue was full was lost, such as all but the
+first KiB of a file given to cat at once: the ring in front of the tty
+dropped what it had no room for, and the serial keyboard's thread gave the
+tty characters it could not keep. Both now leave the input with the host
+until a program has read. The rule for the tty is that of a
+pseudo-terminal.
+
+A character with its eighth bit set was taken for a line error, since char is
+signed and the bits above the eighth say what is wrong with a character, and
+the output lost that bit. No text but ASCII passed the console.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/wasm/km.c              | 35 ++++++++++++++++++++++++++++------
+ osfmk/console/serial_general.c |  8 ++++++++
+ osfmk/wasm/wasi.c              |  9 +++++----
+ osfmk/wasm/wasi.h              |  2 ++
+ pexpert/wasm/pe_init.c         | 26 +++++++++++++++++++------
+ 5 files changed, 64 insertions(+), 16 deletions(-)
+
+diff --git a/bsd/dev/wasm/km.c b/bsd/dev/wasm/km.c
+index d3dab9b..eca1528 100644
+--- a/bsd/dev/wasm/km.c
++++ b/bsd/dev/wasm/km.c
+@@ -36,6 +36,7 @@ extern void     console_write(char *, int);
+ 
+ void    kminit(void);
+ void    cons_cinput(char ch);
++bool    cons_has_room(void);
+ 
+ /*
+  * 'Global' variables, shared only by this file and conf.c.
+@@ -342,7 +343,6 @@ static int
+ kmoutput(struct tty * tp)
+ {
+ 	unsigned char   buf[80];        /* buffer; limits output per call */
+-	unsigned char   *cp;
+ 	int     cc = -1;
+ 
+ 	/* While there is data available to be output... */
+@@ -358,10 +358,6 @@ kmoutput(struct tty * tp)
+ 		cc = min(cc, sizeof(buf));
+ 		/* copy the output queue contents to the buffer */
+ 		(void) q_to_b(&tp->t_outq, buf, cc);
+-		for (cp = buf; cp < &buf[cc]; cp++) {
+-			/* output the buffer one charatcer at a time */
+-			*cp = *cp & 0x7f;
+-		}
+ 		if (cc > 1) {
+ 			console_write((char *)buf, cc);
+ 		} else {
+@@ -403,6 +399,33 @@ cons_cinput(char ch)
+ 	struct tty *tp = km_tty[0];     /* XXX */
+ 
+ 	tty_lock(tp);
+-	(*linesw[tp->t_line].l_rint)(ch, tp);
++	/* The bits above the character's eight say what is wrong with it. */
++	(*linesw[tp->t_line].l_rint)((unsigned char)ch, tp);
++	tty_unlock(tp);
++}
++
++/*
++ * cons_has_room
++ *
++ * Whether the tty would keep another character: the line discipline drops
++ * what comes while its queue is full. The rule is that of a pseudo-terminal
++ * (ptcwrite): a line without an end is taken all the same while there is no
++ * other to read, since no program could make room.
++ *
++ * Locks:	As cons_cinput.
++ */
++bool
++cons_has_room(void)
++{
++	struct tty *tp = km_tty[0];     /* XXX */
++	bool room;
++
++	if (tp == NULL) {               /* before kminit */
++		return false;
++	}
++	tty_lock(tp);
++	room = tp->t_rawq.c_cc + tp->t_canq.c_cc < TTYHOG - 2 ||
++	    (tp->t_canq.c_cc == 0 && ISSET(tp->t_lflag, ICANON));
+ 	tty_unlock(tp);
++	return room;
+ }
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..a21acc2 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -40,6 +40,9 @@
+ #include <libkern/section_keywords.h>
+ 
+ extern void cons_cinput(char ch);               /* The BSD routine that gets characters */
++#ifdef __wasm__
++extern bool cons_has_room(void);                /* Whether it would keep another one */
++#endif
+ 
+ SECURITY_READ_ONLY_LATE(unsigned int) serialmode;                               /* Serial mode keyboard and console control */
+ 
+@@ -82,6 +85,11 @@ serial_keyboard_poll(void)
+ 	uint64_t next;
+ 
+ 	while (1) {
++#ifdef __wasm__
++		if (!cons_has_room()) { /* Leave the rest until a program has read */
++			break;
++		}
++#endif
+ 		chr = _serial_getc(false); /* Get a character if there is one */
+ 		if (chr < 0) { /* The serial buffer is empty */
+ 			break;
+diff --git a/osfmk/wasm/wasi.c b/osfmk/wasm/wasi.c
+index 0b36343..29bdeb0 100644
+--- a/osfmk/wasm/wasi.c
++++ b/osfmk/wasm/wasi.c
+@@ -189,15 +189,16 @@ wasm_console_read(void *buf, size_t count)
+ }
+ 
+ /*
+- * Wait for console input, a host event (which wakes poll_oneoff early) or
+- * the timeout (< 0: none).  This is where the host's event loop runs.
++ * Wait for console input the kernel has room for, a host event (which wakes
++ * poll_oneoff early) or the timeout (< 0: none).  This is where the host's
++ * event loop runs.
+  */
+ void
+ wasm_idle(int64_t timeout_ns)
+ {
+ 	unsigned int n = 0;
+ 
+-	if (!wasi_stdin_gone) {
++	if (!wasi_stdin_gone && wasm_console_wanted()) {
+ 		wasi_sub_stdin(&wasi_subs[n++]);
+ 	}
+ 	if (timeout_ns >= 0) {
+@@ -215,7 +216,7 @@ void
+ wasm_yield(void)
+ {
+ 	wasi_sched_yield();
+-	if (wasm_console_readable()) {
++	if (wasm_console_wanted() && wasm_console_readable()) {
+ 		wasi_raise_console_irq();
+ 	}
+ }
+diff --git a/osfmk/wasm/wasi.h b/osfmk/wasm/wasi.h
+index d93c199..cda7bbe 100644
+--- a/osfmk/wasm/wasi.h
++++ b/osfmk/wasm/wasi.h
+@@ -128,6 +128,8 @@ extern uint64_t wasm_clock_realtime(void);
+ extern size_t   wasm_console_write(const void *buf, size_t len);
+ extern size_t   wasm_console_read(void *buf, size_t len);
+ extern bool     wasm_console_readable(void);
++/* Whether the kernel has room for console input (pexpert/wasm/pe_init.c). */
++extern bool     wasm_console_wanted(void);
+ extern void     wasm_idle(int64_t timeout_ns);
+ extern void     wasm_yield(void);
+ extern void     wasm_random(void *buf, size_t len);
+diff --git a/pexpert/wasm/pe_init.c b/pexpert/wasm/pe_init.c
+index 1032346..1a7e7b9 100644
+--- a/pexpert/wasm/pe_init.c
++++ b/pexpert/wasm/pe_init.c
+@@ -237,7 +237,10 @@ PE_init_cpu(void)
+ 
+ #pragma mark console
+ 
+-/* Console input from the host, filled when its IRQ bit arrives. */
++/*
++ * Console input from the host, filled when its IRQ bit arrives.  What it has
++ * no room for stays with the host.
++ */
+ #define WASM_CONS_RING 1024
+ static uint8_t  cons_ring[WASM_CONS_RING];
+ static uint32_t cons_head, cons_tail;
+@@ -246,21 +249,32 @@ extern void cnputc_unbuffered(char);
+ extern void serial_keyboard_poll(void);
+ extern int thread_wakeup_prim(void *event, int one_thread, int result);
+ 
++static uint32_t
++wasm_cons_room(void)
++{
++	return WASM_CONS_RING - (cons_head - cons_tail);
++}
++
++bool
++wasm_console_wanted(void)
++{
++	return wasm_cons_room() != 0;
++}
++
+ static void
+ wasm_cons_fill(void)
+ {
+ 	uint8_t buf[256];
+ 	size_t n;
+ 
+-	while (wasm_console_readable()) {
+-		n = wasm_console_read(buf, sizeof(buf));
++	while (wasm_console_wanted() && wasm_console_readable()) {
++		n = wasm_cons_room();
++		n = wasm_console_read(buf, n < sizeof(buf) ? n : sizeof(buf));
+ 		if (n == 0) {
+ 			break;
+ 		}
+ 		for (size_t i = 0; i < n; i++) {
+-			if (cons_head - cons_tail < WASM_CONS_RING) {
+-				cons_ring[cons_head++ % WASM_CONS_RING] = buf[i];
+-			}
++			cons_ring[cons_head++ % WASM_CONS_RING] = buf[i];
+ 		}
+ 	}
+ }
